@@ -5,6 +5,7 @@ import type {
   StreamLogEntry,
   StreamSessionRecord,
   SystemInfo,
+  VerticalFitMode,
   VideoAsset,
   VideoQualityPreset,
   WsServerEvent,
@@ -23,6 +24,7 @@ export interface StreamConfigPatch {
   videoId?: string | null;
   loop?: boolean;
   quality?: VideoQualityPreset;
+  verticalFitMode?: VerticalFitMode;
   fps?: 30 | 60;
   autoReconnect?: boolean;
   youtubeBroadcastId?: string | null;
@@ -36,6 +38,7 @@ export interface CreateStreamPayload {
   videoId?: string | null;
   loop: boolean;
   quality: VideoQualityPreset;
+  verticalFitMode: VerticalFitMode;
   fps: 30 | 60;
   autoReconnect: boolean;
 }

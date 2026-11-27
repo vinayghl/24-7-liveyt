@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { THUMBNAILS_DIR, VIDEOS_DIR } from './config.ts';
-import type { VideoQualityPreset } from '../src/types/streaming.ts';
+import type { VerticalFitMode, VideoQualityPreset } from '../src/types/streaming.ts';
 
 function isPrivateOrLoopbackIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
@@ -87,10 +87,17 @@ export function validateStreamKey(rawKey: string): { valid: boolean; trimmed?: s
 }
 
 export function validateQualityPreset(raw: unknown): VideoQualityPreset {
-  if (raw === 'copy' || raw === '1080p' || raw === '720p' || raw === '480p') {
+  if (raw === '1080p' || raw === '720p' || raw === '480p') {
     return raw;
   }
-  return '720p';
+  return '1080p';
+}
+
+export function validateVerticalFitMode(raw: unknown): VerticalFitMode {
+  if (raw === 'blur' || raw === 'crop' || raw === 'stretch') {
+    return raw;
+  }
+  return 'blur';
 }
 
 export function resolveSafeVideoPath(storedFilename: string): string {

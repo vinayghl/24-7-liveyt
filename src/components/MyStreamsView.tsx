@@ -1,7 +1,12 @@
 import { useEffect, useState } from 'react';
 import { ExternalLink, Play, Plus, Repeat, RotateCw, Square, Trash2, X } from 'lucide-react';
 import type { CreateStreamPayload } from '../hooks/useStreamSocket';
-import type { StreamConfigPublic, VideoAsset, VideoQualityPreset } from '../types/streaming';
+import type {
+  StreamConfigPublic,
+  VerticalFitMode,
+  VideoAsset,
+  VideoQualityPreset,
+} from '../types/streaming';
 import { apiUrl } from '../utils/backendUrl';
 import { computeElapsedSec, formatDuration } from '../utils/format';
 import { StatusIndicator } from './StatusIndicator';
@@ -37,7 +42,8 @@ export function MyStreamsView({
   const [rtmpUrl, setRtmpUrl] = useState(defaultRtmpUrl);
   const [streamKey, setStreamKey] = useState('');
   const [videoId, setVideoId] = useState('');
-  const [quality, setQuality] = useState<VideoQualityPreset>('720p');
+  const [quality, setQuality] = useState<VideoQualityPreset>('1080p');
+  const [verticalFitMode, setVerticalFitMode] = useState<VerticalFitMode>('blur');
   const [fps, setFps] = useState<30 | 60>(30);
   const [loop, setLoop] = useState(true);
   const [autoReconnect, setAutoReconnect] = useState(true);
@@ -61,6 +67,7 @@ export function MyStreamsView({
         videoId: videoId || null,
         loop,
         quality,
+        verticalFitMode,
         fps,
         autoReconnect,
       });
@@ -177,7 +184,12 @@ export function MyStreamsView({
                       </div>
                     </td>
                     <td className="px-4 py-3.5 font-mono text-xs text-zinc-300 whitespace-nowrap">
-                      {stream.quality.toUpperCase()} · {stream.fps} FPS
+                      {stream.quality === '480p'
+                        ? '480×854'
+                        : stream.quality === '720p'
+                          ? '720×1280'
+                          : '1080×1920'}{' '}
+                      9:16 · {(stream.verticalFitMode ?? 'blur').toUpperCase()} · {stream.fps} FPS
                     </td>
                     <td className="px-4 py-3.5 text-right font-mono text-xs text-zinc-200 tabular-nums whitespace-nowrap">
                       {isActive ? formatDuration(uptime) : '—'}
@@ -348,20 +360,33 @@ export function MyStreamsView({
                 </select>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                    Quality
+                    Vertical Output
                   </label>
                   <select
                     value={quality}
                     onChange={(e) => setQuality(e.target.value as VideoQualityPreset)}
                     className="w-full rounded-lg border border-white/[0.1] bg-[#0B0C10] px-3 py-2 text-xs text-zinc-100"
                   >
-                    <option value="720p">720p HD (3000 kbps)</option>
-                    <option value="1080p">1080p Full HD (4500 kbps)</option>
-                    <option value="480p">480p SD (1500 kbps)</option>
-                    <option value="copy">Source Passthrough</option>
+                    <option value="1080p">1080×1920 (9:16 HD)</option>
+                    <option value="720p">720×1280 (9:16)</option>
+                    <option value="480p">480×854 (9:16 Eco)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1.5">
+                    Portrait Fit
+                  </label>
+                  <select
+                    value={verticalFitMode}
+                    onChange={(e) => setVerticalFitMode(e.target.value as VerticalFitMode)}
+                    className="w-full rounded-lg border border-white/[0.1] bg-[#0B0C10] px-3 py-2 text-xs text-zinc-100"
+                  >
+                    <option value="blur">Blurred Background</option>
+                    <option value="crop">Crop to Fill</option>
+                    <option value="stretch">Stretch to Fill</option>
                   </select>
                 </div>
                 <div>

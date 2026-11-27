@@ -28,6 +28,7 @@ import type { StreamConfigPatch, UploadProgressDetail } from '../hooks/useStream
 import type {
   StreamConfigPublic,
   StreamLogEntry,
+  VerticalFitMode,
   VideoAsset,
   VideoQualityPreset,
   YouTubeBroadcastItem,
@@ -102,7 +103,8 @@ export function DashboardView({
   const [showKey, setShowKey] = useState(false);
   const [videoId, setVideoId] = useState<string>('');
   const [loop, setLoop] = useState(true);
-  const [quality, setQuality] = useState<VideoQualityPreset>('720p');
+  const [quality, setQuality] = useState<VideoQualityPreset>('1080p');
+  const [verticalFitMode, setVerticalFitMode] = useState<VerticalFitMode>('blur');
   const [fps, setFps] = useState<30 | 60>(30);
   const [autoReconnect, setAutoReconnect] = useState(true);
 
@@ -127,6 +129,8 @@ export function DashboardView({
   const logsEndRef = useRef<HTMLDivElement | null>(null);
   const thumbInputRef = useRef<HTMLInputElement | null>(null);
   const authUnsubRef = useRef<(() => void) | null>(null);
+  const fgVideoRef = useRef<HTMLVideoElement | null>(null);
+  const bgVideoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
     return () => {
@@ -142,6 +146,7 @@ export function DashboardView({
     setVideoId(activeStream.videoId ?? '');
     setLoop(activeStream.loop);
     setQuality(activeStream.quality);
+    setVerticalFitMode(activeStream.verticalFitMode ?? 'blur');
     setFps(activeStream.fps);
     setAutoReconnect(activeStream.autoReconnect);
     setYtBroadcastInput(activeStream.youtubeBroadcastId ?? '');
@@ -210,6 +215,9 @@ export function DashboardView({
       ? computeElapsedSec(activeStream.lastLiveAt || activeStream.startedAt, nowMs)
       : 0;
 
+  const targetDims =
+    quality === '480p' ? '480×854' : quality === '720p' ? '720×1280' : '1080×1920';
+
   const buildPatch = (): StreamConfigPatch => {
     const patch: StreamConfigPatch = {
       title: title.trim() || activeStream.title,
@@ -217,6 +225,7 @@ export function DashboardView({
       videoId: videoId || null,
       loop,
       quality,
+      verticalFitMode,
       fps,
       autoReconnect,
     };
@@ -409,6 +418,45 @@ export function DashboardView({
 
   return (
     <div className="space-y-6">
+      {/* Shorts-Only Vertical Streaming Status Banner */}
+      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-white/[0.08] overflow-hidden rounded-xl border border-white/[0.08] bg-[#111318]">
+        <div className="px-4 py-3">
+          <p className="text-[11px] font-medium tracking-wider text-zinc-500 uppercase">
+            STREAM FORMAT
+          </p>
+          <p className="mt-0.5 font-mono text-xs font-semibold text-zinc-100">
+            VERTICAL 9:16 ({targetDims})
+          </p>
+        </div>
+        <div className="px-4 py-3">
+          <p className="text-[11px] font-medium tracking-wider text-zinc-500 uppercase">
+            DESTINATION
+          </p>
+          <p className="mt-0.5 font-mono text-xs font-semibold text-zinc-100">
+            YOUTUBE VERTICAL LIVE
+          </p>
+        </div>
+        <div className="px-4 py-3">
+          <p className="text-[11px] font-medium tracking-wider text-zinc-500 uppercase">
+            DISCOVERY
+          </p>
+          <p className="mt-0.5 font-mono text-xs font-semibold text-emerald-400">
+            SHORTS LIVE FEED ELIGIBLE
+          </p>
+        </div>
+        <div className="px-4 py-3">
+          <p className="text-[11px] font-medium tracking-wider text-zinc-500 uppercase">
+            STREAM STATUS
+          </p>
+          <div className="mt-0.5 flex items-center gap-2">
+            <StatusIndicator status={activeStream.status} size="sm" />
+            <span className="font-mono text-[11px] text-zinc-500">
+              Single Stream · Dual Off
+            </span>
+          </div>
+        </div>
+      </section>
+
       {/* Top Broadcast Control Strip */}
       <section className="rounded-xl border border-white/[0.08] bg-gradient-to-b from-white/[0.03] to-[#111318] p-5">
         <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
@@ -449,7 +497,9 @@ export function DashboardView({
                 <span aria-hidden="true">·</span>
                 <span>{activeStream.loop ? 'Looping indefinitely' : 'Play once'}</span>
                 <span aria-hidden="true">·</span>
-                <span className="font-mono">{activeStream.quality.toUpperCase()}</span>
+                <span className="font-mono">
+                  {targetDims} 9:16 · {verticalFitMode.toUpperCase()}
+                </span>
                 {activeStream.telemetry && activeStream.status === 'LIVE' && (
                   <>
                     <span aria-hidden="true">·</span>
@@ -581,17 +631,39 @@ export function DashboardView({
               </div>
             </div>
 
-            <div className="relative aspect-video w-full bg-black">
-              {selectedVideo && !previewError ? (
-                <>
-                  {(() => {
+            <div className="flex items-center justify-center bg-[#08090C] px-4 py-5">
+              <div className="relative aspect-[9/16] w-full max-w-[290px] sm:max-w-[310px] overflow-hidden rounded-2xl border border-white/[0.14] bg-black shadow-2xl">
+                {selectedVideo && !previewError ? (
+                  (() => {
                     const usingTranscode =
                       useTranscodePreview || !isWebNativeVideo(selectedVideo);
                     const previewSrc = getVideoPreviewUrl(selectedVideo, useTranscodePreview);
+                    const syncBgVideo = () => {
+                      const fg = fgVideoRef.current;
+                      const bg = bgVideoRef.current;
+                      if (!fg || !bg) return;
+                      if (Math.abs(bg.currentTime - fg.currentTime) > 0.25) {
+                        bg.currentTime = fg.currentTime;
+                      }
+                    };
                     return (
                       <>
+                        {verticalFitMode === 'blur' && (
+                          <video
+                            ref={bgVideoRef}
+                            key={`bg-${selectedVideo.id}-${usingTranscode ? 'transcode' : 'native'}`}
+                            src={previewSrc}
+                            autoPlay={activeStream.status === 'LIVE'}
+                            loop={loop}
+                            muted
+                            playsInline
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover blur-xl opacity-75"
+                          />
+                        )}
                         <video
-                          key={`${selectedVideo.id}-${usingTranscode ? 'transcode' : 'native'}`}
+                          ref={fgVideoRef}
+                          key={`fg-${selectedVideo.id}-${usingTranscode ? 'transcode' : 'native'}`}
                           src={previewSrc}
                           poster={effectiveThumbSrc ?? undefined}
                           controls
@@ -599,6 +671,14 @@ export function DashboardView({
                           loop={loop}
                           muted={mutedPreview}
                           playsInline
+                          onPlay={() => {
+                            syncBgVideo();
+                            void bgVideoRef.current?.play().catch(() => {});
+                          }}
+                          onPause={() => {
+                            bgVideoRef.current?.pause();
+                          }}
+                          onSeeked={syncBgVideo}
                           onError={() => {
                             if (!usingTranscode) {
                               setUseTranscodePreview(true);
@@ -606,60 +686,66 @@ export function DashboardView({
                               setPreviewError(true);
                             }
                           }}
-                          className="h-full w-full object-contain"
+                          className={`relative z-10 h-full w-full ${
+                            verticalFitMode === 'crop'
+                              ? 'object-cover'
+                              : verticalFitMode === 'stretch'
+                                ? 'object-fill'
+                                : 'object-contain'
+                          }`}
                         />
-                        <div className="pointer-events-none absolute top-3 left-3 flex items-center gap-2 rounded-md bg-black/75 px-2.5 py-1 backdrop-blur-sm border border-white/10">
-                          <StatusIndicator status={activeStream.status} size="sm" />
-                          <span className="text-xs text-zinc-200 font-medium truncate max-w-[200px]">
-                            {selectedVideo.originalName}
-                          </span>
-                          {usingTranscode && (
-                            <span className="text-[10px] font-mono text-zinc-400 border-l border-white/15 pl-2">
-                              Web Transcode
+                        <div className="pointer-events-none absolute top-3 left-3 right-3 z-20 flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 rounded-md bg-black/75 px-2.5 py-1 backdrop-blur-sm border border-white/10 min-w-0">
+                            <StatusIndicator status={activeStream.status} size="sm" />
+                            <span className="text-xs text-zinc-200 font-medium truncate">
+                              {selectedVideo.originalName}
                             </span>
-                          )}
+                          </div>
+                          <span className="shrink-0 rounded-md bg-black/75 px-2 py-1 font-mono text-[10px] text-zinc-300 border border-white/10">
+                            9:16 · {targetDims}
+                          </span>
                         </div>
                       </>
                     );
-                  })()}
-                </>
-              ) : (
-                <div className="relative flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center">
-                  {effectiveThumbSrc && previewError && (
-                    <img
-                      src={effectiveThumbSrc}
-                      alt={`${activeStream.title} poster`}
-                      className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-20"
-                    />
-                  )}
-                  <div className="relative z-10 flex flex-col items-center gap-2">
-                    <Film className="h-9 w-9 text-zinc-500" />
-                    <p className="text-sm font-medium text-zinc-200">
-                      {previewError
-                        ? 'Unable to load video preview stream'
-                        : 'No video selected for preview'}
-                    </p>
-                    <p className="max-w-sm text-xs text-zinc-400">
-                      {previewError
-                        ? 'The source file may still be transcoding or missing on server disk. Your FFmpeg broadcast engine can still stream when the file is present.'
-                        : 'Upload an MP4, MOV, or MKV file or select one from your library in the configuration panel.'}
-                    </p>
-                    {previewError && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPreviewError(false);
-                          setUseTranscodePreview(true);
-                        }}
-                        className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-white/15 cursor-pointer"
-                      >
-                        <RotateCw className="h-3.5 w-3.5" />
-                        Retry FFmpeg Preview
-                      </button>
+                  })()
+                ) : (
+                  <div className="relative flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center">
+                    {effectiveThumbSrc && previewError && (
+                      <img
+                        src={effectiveThumbSrc}
+                        alt={`${activeStream.title} poster`}
+                        className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-20"
+                      />
                     )}
+                    <div className="relative z-10 flex flex-col items-center gap-2">
+                      <Film className="h-9 w-9 text-zinc-500" />
+                      <p className="text-sm font-medium text-zinc-200">
+                        {previewError
+                          ? 'Unable to load vertical preview'
+                          : 'Vertical 9:16 Preview'}
+                      </p>
+                      <p className="max-w-[230px] text-xs text-zinc-400">
+                        {previewError
+                          ? 'The source file may still be processing or missing on disk.'
+                          : 'Select or upload a video to preview 1080×1920 Shorts framing before going live.'}
+                      </p>
+                      {previewError && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPreviewError(false);
+                            setUseTranscodePreview(true);
+                          }}
+                          className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-white/15 cursor-pointer"
+                        >
+                          <RotateCw className="h-3.5 w-3.5" />
+                          Retry FFmpeg Preview
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
 
             {/* Live FFmpeg Telemetry Strip */}
@@ -1154,14 +1240,60 @@ export function DashboardView({
               </div>
             </div>
 
-            {/* Group 3: Encoding & Reliability */}
+            {/* Group 3: Vertical 9:16 Encoding & Fitting */}
             <div className="space-y-3.5 border-t border-white/[0.08] pt-4">
-              <p className="text-xs font-semibold text-zinc-300">3. Encoding & Reliability</p>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-zinc-300">
+                  3. Vertical 9:16 Fitting &amp; Shorts Encoding
+                </p>
+                <span className="font-mono text-[11px] text-zinc-400">Portrait Only</span>
+              </div>
+
+              <div>
+                <p className="text-xs text-zinc-400 mb-2">Landscape-to-Portrait Fitting Mode</p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {[
+                    {
+                      id: 'blur' as VerticalFitMode,
+                      label: 'Blurred BG',
+                      hint: 'Fit full video + blur',
+                    },
+                    {
+                      id: 'crop' as VerticalFitMode,
+                      label: 'Crop to Fill',
+                      hint: 'Fill 9:16 edge-to-edge',
+                    },
+                    {
+                      id: 'stretch' as VerticalFitMode,
+                      label: 'Stretch',
+                      hint: 'Stretch to 9:16 frame',
+                    },
+                  ].map((mode) => {
+                    const selected = verticalFitMode === mode.id;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        disabled={isRunning}
+                        onClick={() => setVerticalFitMode(mode.id)}
+                        className={`rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer disabled:opacity-55 ${
+                          selected
+                            ? 'border-rose-500/70 bg-rose-500/15 text-zinc-100'
+                            : 'border-white/[0.08] bg-[#0B0C10] text-zinc-400 hover:border-white/[0.16] hover:text-zinc-200'
+                        }`}
+                      >
+                        <p className="text-xs font-semibold">{mode.label}</p>
+                        <p className="text-[11px] text-zinc-500 mt-0.5">{mode.hint}</p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="quality-preset" className="block text-xs text-zinc-400 mb-1.5">
-                    Encoding Quality
+                    Vertical Output Resolution
                   </label>
                   <select
                     id="quality-preset"
@@ -1170,10 +1302,9 @@ export function DashboardView({
                     onChange={(e) => setQuality(e.target.value as VideoQualityPreset)}
                     className="w-full rounded-lg border border-white/[0.1] bg-[#0B0C10] px-3 py-2 text-xs text-zinc-100 focus:border-rose-500/60 focus:outline-none disabled:opacity-60"
                   >
-                    <option value="720p">720p HD (3000 kbps)</option>
-                    <option value="1080p">1080p Full HD (4500 kbps)</option>
-                    <option value="480p">480p SD (1500 kbps)</option>
-                    <option value="copy">Source Passthrough (Low CPU)</option>
+                    <option value="1080p">1080 × 1920 Portrait (9:16 · 4500 kbps)</option>
+                    <option value="720p">720 × 1280 Portrait (9:16 · 3000 kbps)</option>
+                    <option value="480p">480 × 854 Portrait (9:16 · 1800 kbps)</option>
                   </select>
                 </div>
 
@@ -1183,7 +1314,7 @@ export function DashboardView({
                   </label>
                   <select
                     id="fps-select"
-                    disabled={isRunning || quality === 'copy'}
+                    disabled={isRunning}
                     value={fps}
                     onChange={(e) => setFps(Number(e.target.value) === 60 ? 60 : 30)}
                     className="w-full rounded-lg border border-white/[0.1] bg-[#0B0C10] px-3 py-2 text-xs text-zinc-100 focus:border-rose-500/60 focus:outline-none disabled:opacity-60"
@@ -1193,6 +1324,10 @@ export function DashboardView({
                   </select>
                 </div>
               </div>
+
+              <p className="text-[11px] text-zinc-500">
+                Single vertical RTMP stream only. Horizontal 16:9 output and YouTube Dual Streaming are disabled for Shorts Live Feed eligibility.
+              </p>
 
               <div className="space-y-2">
                 <label className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.07] bg-white/[0.02] px-3.5 py-2.5 cursor-pointer">

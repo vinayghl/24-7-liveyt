@@ -10,11 +10,12 @@ COPY package.json package-lock.json* ./
 RUN npm install --include=dev --no-audit --no-fund
 
 COPY . .
-RUN npm run build && mkdir -p data storage/videos storage/thumbnails
+RUN npm run build \
+  && mkdir -p data storage/videos storage/thumbnails \
+  && npm cache clean --force
 
 ENV NODE_ENV=production
-ENV PORT=3000
 
-EXPOSE 3000
+EXPOSE 3000 8080
 
-CMD ["npm", "start"]
+CMD ["node", "--max-old-space-size=256", "server.ts"]

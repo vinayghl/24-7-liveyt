@@ -1,6 +1,8 @@
 export type StreamStatus = 'OFFLINE' | 'CONNECTING' | 'LIVE' | 'RECONNECTING' | 'ERROR';
 
-export type VideoQualityPreset = 'copy' | '1080p' | '720p' | '480p';
+export type VideoQualityPreset = '1080p' | '720p' | '480p';
+
+export type VerticalFitMode = 'blur' | 'crop' | 'stretch';
 
 export interface VideoAsset {
   id: string;
@@ -48,6 +50,7 @@ export interface StreamConfigPublic {
   videoId: string | null;
   loop: boolean;
   quality: VideoQualityPreset;
+  verticalFitMode: VerticalFitMode;
   fps: 30 | 60;
   autoReconnect: boolean;
   status: StreamStatus;

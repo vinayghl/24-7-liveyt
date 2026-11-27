@@ -145,7 +145,7 @@ function buildFfmpegArgs(
   video: VideoAsset,
   videoPath: string,
   rtmpDestination: string,
-): { args: string[]; autoTranscodedCopy: boolean } {
+): { args: string[]; width: number; height: number; fitMode: 'blur' | 'crop' | 'stretch' } {
   const args: string[] = ['-hide_banner', '-loglevel', 'verbose', '-fflags', '+genpts', '-re'];
 
   if (stream.loop) {
@@ -156,74 +156,85 @@ function buildFfmpegArgs(
 
   if (!video.hasAudio) {
     args.push('-re', '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
-    args.push('-map', '0:v:0', '-map', '1:a:0');
-    if (!stream.loop) {
-      args.push('-shortest');
-    }
   }
 
+  // Shorts-Only Vertical Streaming Mode: NEVER send horizontal 16:9 or raw copy.
+  const effectiveQuality =
+    stream.quality === '480p' || stream.quality === '720p' ? stream.quality : '1080p';
+  const outW = effectiveQuality === '480p' ? 480 : effectiveQuality === '720p' ? 720 : 1080;
+  const outH = effectiveQuality === '480p' ? 854 : effectiveQuality === '720p' ? 1280 : 1920;
+  const videoBitrate =
+    effectiveQuality === '1080p' ? '4500k' : effectiveQuality === '720p' ? '3000k' : '1800k';
+  const bufSize =
+    effectiveQuality === '1080p' ? '9000k' : effectiveQuality === '720p' ? '6000k' : '3600k';
   const gop = stream.fps * 2;
-  const srcCodec = (video.videoCodec || '').toLowerCase();
-  const canCopyVideo =
-    stream.quality === 'copy' && (srcCodec === 'h264' || srcCodec === 'avc1');
-  const autoTranscodedCopy = stream.quality === 'copy' && !canCopyVideo;
+  const fitMode: 'blur' | 'crop' | 'stretch' =
+    stream.verticalFitMode === 'crop' || stream.verticalFitMode === 'stretch'
+      ? stream.verticalFitMode
+      : 'blur';
+  const preset = effectiveQuality === '1080p' || stream.fps === 60 ? 'superfast' : 'veryfast';
 
-  if (video.hasAudio) {
-    args.push('-af', 'aresample=async=1:first_pts=0');
-  }
-
-  if (canCopyVideo) {
-    args.push('-c:v', 'copy');
-    args.push('-c:a', 'aac', '-b:a', '128k', '-ar', '44100');
-  } else {
-    const effectiveQuality = autoTranscodedCopy ? '720p' : stream.quality;
-    const scaleFilter =
-      effectiveQuality === '1080p'
-        ? 'scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,format=yuv420p'
-        : effectiveQuality === '720p'
-          ? 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p'
-          : 'scale=854:480:force_original_aspect_ratio=decrease,pad=854:480:(ow-iw)/2:(oh-ih)/2,format=yuv420p';
-
-    const videoBitrate =
-      effectiveQuality === '1080p' ? '4500k' : effectiveQuality === '720p' ? '3000k' : '1500k';
-    const bufSize =
-      effectiveQuality === '1080p' ? '9000k' : effectiveQuality === '720p' ? '6000k' : '3000k';
-    const preset =
-      effectiveQuality === '1080p' || stream.fps === 60 ? 'superfast' : 'veryfast';
-
+  if (fitMode === 'blur') {
+    const bgW = 270;
+    const bgH = 480;
     args.push(
-      '-vf',
-      scaleFilter,
-      '-c:v',
-      'libx264',
-      '-preset',
-      preset,
-      '-threads',
-      '0',
-      '-r',
-      String(stream.fps),
-      '-g',
-      String(gop),
-      '-keyint_min',
-      String(gop),
-      '-sc_threshold',
-      '0',
-      '-b:v',
-      videoBitrate,
-      '-maxrate',
-      videoBitrate,
-      '-bufsize',
-      bufSize,
-      '-c:a',
-      'aac',
-      '-b:a',
-      '128k',
-      '-ar',
-      '44100',
+      '-filter_complex',
+      `[0:v]split=2[bg_src][fg_src];[bg_src]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase,crop=${bgW}:${bgH},boxblur=12:2,scale=${outW}:${outH}:flags=bilinear[bg];[fg_src]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]`,
+      '-map',
+      '[vout]',
     );
+    if (video.hasAudio) {
+      args.push('-map', '0:a:0', '-af', 'aresample=async=1:first_pts=0');
+    } else {
+      args.push('-map', '1:a:0');
+      if (!stream.loop) {
+        args.push('-shortest');
+      }
+    }
+  } else {
+    const vf =
+      fitMode === 'crop'
+        ? `scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},setsar=1,format=yuv420p`
+        : `scale=${outW}:${outH},setsar=1,format=yuv420p`;
+
+    if (!video.hasAudio) {
+      args.push('-map', '0:v:0', '-map', '1:a:0');
+      if (!stream.loop) {
+        args.push('-shortest');
+      }
+    } else {
+      args.push('-af', 'aresample=async=1:first_pts=0');
+    }
+    args.push('-vf', vf);
   }
 
   args.push(
+    '-c:v',
+    'libx264',
+    '-preset',
+    preset,
+    '-threads',
+    '0',
+    '-r',
+    String(stream.fps),
+    '-g',
+    String(gop),
+    '-keyint_min',
+    String(gop),
+    '-sc_threshold',
+    '0',
+    '-b:v',
+    videoBitrate,
+    '-maxrate',
+    videoBitrate,
+    '-bufsize',
+    bufSize,
+    '-c:a',
+    'aac',
+    '-b:a',
+    '128k',
+    '-ar',
+    '44100',
     '-avoid_negative_ts',
     'make_zero',
     '-max_muxing_queue_size',
@@ -234,7 +245,7 @@ function buildFfmpegArgs(
     'flv',
     rtmpDestination,
   );
-  return { args, autoTranscodedCopy };
+  return { args, width: outW, height: outH, fitMode };
 }
 
 class StreamManager extends EventEmitter {
@@ -587,20 +598,12 @@ class StreamManager extends EventEmitter {
     this.clearWatchdog(worker);
 
     const rtmpDestination = `${rtmpBaseUrl}/${worker.secretKey}`;
-    const { args, autoTranscodedCopy } = buildFfmpegArgs(stream, video, videoPath, rtmpDestination);
-
-    if (autoTranscodedCopy) {
-      this.appendLog(
-        worker.streamId,
-        'warn',
-        `Source codec (${video.videoCodec}) is not H.264; automatically encoding to 720p H.264 for YouTube RTMPS compatibility.`,
-      );
-    }
+    const { args, width, height, fitMode } = buildFfmpegArgs(stream, video, videoPath, rtmpDestination);
 
     this.appendLog(
       worker.streamId,
       'info',
-      `Starting FFmpeg broadcast (${stream.quality.toUpperCase()} · ${stream.fps} FPS · ${
+      `Starting Vertical 9:16 FFmpeg broadcast (${width}x${height} Portrait · Fit: ${fitMode.toUpperCase()} · ${stream.fps} FPS · ${
         stream.loop ? 'Infinite Loop' : 'Play Once'
       }) -> ${rtmpBaseUrl}/***MASKED_KEY***`,
     );

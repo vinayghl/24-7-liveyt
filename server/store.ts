@@ -14,6 +14,7 @@ import type {
   StreamSessionRecord,
   StreamStatus,
   StreamTelemetry,
+  VerticalFitMode,
   VideoAsset,
   VideoQualityPreset,
 } from '../src/types/streaming.ts';
@@ -28,6 +29,7 @@ export interface StoredStreamRecord {
   videoId: string | null;
   loop: boolean;
   quality: VideoQualityPreset;
+  verticalFitMode: VerticalFitMode;
   fps: 30 | 60;
   autoReconnect: boolean;
   status: StreamStatus;
@@ -76,7 +78,8 @@ function createInitialStore(): PersistedStore {
         destinationFingerprint: null,
         videoId: null,
         loop: true,
-        quality: '720p',
+        quality: '1080p',
+        verticalFitMode: 'blur',
         fps: 30,
         autoReconnect: true,
         status: 'OFFLINE',
@@ -117,7 +120,19 @@ class StoreManager {
       return {
         videos: Array.isArray(parsed.videos) ? parsed.videos : [],
         streams: Array.isArray(parsed.streams) && parsed.streams.length > 0
-          ? parsed.streams
+          ? parsed.streams.map((s) => ({
+              ...s,
+              quality:
+                s.quality === '1080p' || s.quality === '720p' || s.quality === '480p'
+                  ? s.quality
+                  : '1080p',
+              verticalFitMode:
+                s.verticalFitMode === 'blur' ||
+                s.verticalFitMode === 'crop' ||
+                s.verticalFitMode === 'stretch'
+                  ? s.verticalFitMode
+                  : 'blur',
+            }))
           : createInitialStore().streams,
         history: Array.isArray(parsed.history) ? parsed.history : [],
         settings: {
@@ -156,6 +171,7 @@ class StoreManager {
       videoId: record.videoId,
       loop: record.loop,
       quality: record.quality,
+      verticalFitMode: record.verticalFitMode ?? 'blur',
       fps: record.fps,
       autoReconnect: record.autoReconnect,
       status: record.status,

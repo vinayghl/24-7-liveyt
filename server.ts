@@ -43,6 +43,7 @@ import {
   validateQualityPreset,
   validateRtmpUrl,
   validateStreamKey,
+  validateVerticalFitMode,
 } from './server/validation.ts';
 import type { SystemInfo, VideoAsset, WsServerEvent } from './src/types/streaming.ts';
 
@@ -285,8 +286,22 @@ async function startServer(): Promise<void> {
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
   server.requestTimeout = 0;
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
   const wsAlive = new WeakMap<WebSocket, boolean>();
+
+  const attachWsUpgrade = (httpSrv: http.Server) => {
+    httpSrv.on('upgrade', (request, socket, head) => {
+      const pathname = (request.url || '').split('?')[0];
+      if (pathname !== '/ws') {
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    });
+  };
+  attachWsUpgrade(server);
 
   function broadcastWs(event: WsServerEvent): void {
     const encoded = JSON.stringify(event);
@@ -1087,6 +1102,7 @@ async function startServer(): Promise<void> {
       videoId,
       loop: typeof body.loop === 'boolean' ? body.loop : true,
       quality: validateQualityPreset(body.quality),
+      verticalFitMode: validateVerticalFitMode(body.verticalFitMode),
       fps: body.fps === 60 ? 60 : 30,
       autoReconnect:
         typeof body.autoReconnect === 'boolean'
@@ -1171,6 +1187,9 @@ async function startServer(): Promise<void> {
     }
     if (body.quality !== undefined) {
       patch.quality = validateQualityPreset(body.quality);
+    }
+    if (body.verticalFitMode !== undefined) {
+      patch.verticalFitMode = validateVerticalFitMode(body.verticalFitMode);
     }
     if (body.fps === 30 || body.fps === 60) {
       patch.fps = body.fps;
@@ -1591,10 +1610,31 @@ async function startServer(): Promise<void> {
     });
   }
 
+  const extraServers: http.Server[] = [];
+
   server.listen(PORT, '0.0.0.0', async () => {
     console.log(
       `LoopCast Studio server running on http://0.0.0.0:${PORT} (${isDevRuntime ? 'dev' : 'production'})`,
     );
+
+    // On Fly.io, the web deployer sometimes routes internal_port=8080 even when PORT=3000 (or vice versa).
+    // Bind the alternate port cleanly so health checks never time out due to port mismatch.
+    if (!isDevRuntime && (process.env.FLY_APP_NAME || process.env.FLY_MACHINE_ID)) {
+      const altPort = PORT === 8080 ? 3000 : 8080;
+      const altServer = http.createServer(app);
+      altServer.keepAliveTimeout = 65_000;
+      altServer.headersTimeout = 66_000;
+      altServer.requestTimeout = 0;
+      attachWsUpgrade(altServer);
+      altServer.on('error', () => {
+        // Ignore if port is already bound
+      });
+      altServer.listen(altPort, '0.0.0.0', () => {
+        console.log(`LoopCast Studio Fly.io proxy listener also active on :${altPort}`);
+      });
+      extraServers.push(altServer);
+    }
+
     void refreshSystemBinaries().then(() => {
       broadcastWs({ type: 'system:updated', payload: buildSystemInfo() });
     });
@@ -1629,6 +1669,9 @@ async function startServer(): Promise<void> {
     clearInterval(wsHeartbeatTimer);
     clearInterval(cloudKeepaliveTimer);
     streamManager.shutdownForServerRestart();
+    for (const extra of extraServers) {
+      extra.close();
+    }
     server.close(() => {
       process.exit(0);
     });
