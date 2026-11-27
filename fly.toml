@@ -1,29 +1,35 @@
-primary_region = "sin"
+# fly.toml app configuration file generated for 24-7-liveyt-n-g4nw2 on 2026-11-27T15:57:55Z
+#
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
+#
+
+app = '24-7-liveyt-n-g4nw2'
+primary_region = 'iad'
 
 [build]
-  dockerfile = "Dockerfile"
+  dockerfile = 'Dockerfile'
 
 [env]
-  NODE_ENV = "production"
-  PORT = "3000"
-  MAX_UPLOAD_MB = "4096"
-  MAX_STORAGE_MB = "25600"
+  MAX_STORAGE_MB = '25600'
+  MAX_UPLOAD_MB = '4096'
+  NODE_ENV = 'production'
+  PORT = '3000'
 
 [http_service]
-  internal_port = 3000
+  internal_port = 8080
   force_https = true
-  auto_stop_machines = "off"
+  auto_stop_machines = 'off'
   auto_start_machines = true
   min_machines_running = 1
 
   [[http_service.checks]]
-    grace_period = "30s"
-    interval = "30s"
-    method = "GET"
-    path = "/api/health"
-    timeout = "5s"
+    interval = '30s'
+    timeout = '5s'
+    grace_period = '30s'
+    method = 'GET'
+    path = '/api/health'
 
 [[vm]]
-  memory = "1gb"
-  cpu_kind = "shared"
+  memory = '256mb'
+  cpu_kind = 'shared'
   cpus = 1
