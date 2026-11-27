@@ -1,0 +1,129 @@
+import { spawn } from 'node:child_process';
+
+export interface ProbeMetadata {
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  videoCodec: string;
+  audioCodec: string | null;
+  hasAudio: boolean;
+  bitrateKbps: number;
+}
+
+function parseFrameRate(raw: string | undefined): number {
+  if (!raw) return 30;
+  const parts = raw.split('/');
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      const val = num / den;
+      if (val > 0 && val <= 240) return Math.round(val * 100) / 100;
+    }
+  }
+  const direct = Number(raw);
+  return Number.isFinite(direct) && direct > 0 && direct <= 240 ? Math.round(direct * 100) / 100 : 30;
+}
+
+export function checkBinaryVersion(binary: 'ffmpeg' | 'ffprobe'): Promise<{ available: boolean; version: string }> {
+  return new Promise((resolve) => {
+    const proc = spawn(binary, ['-version'], { shell: false });
+    let stdout = '';
+    proc.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    proc.on('error', () => {
+      resolve({ available: false, version: 'Not installed' });
+    });
+    proc.on('close', (code) => {
+      if (code !== 0) {
+        resolve({ available: false, version: 'Unavailable' });
+        return;
+      }
+      const firstLine = stdout.split(/\r?\n/)[0]?.trim() ?? '';
+      const match = firstLine.match(/version\s+([^\s]+)/i);
+      resolve({
+        available: true,
+        version: match ? match[1] : firstLine || 'Installed',
+      });
+    });
+  });
+}
+
+export function probeVideoFile(filePath: string): Promise<ProbeMetadata> {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '-v',
+      'quiet',
+      '-print_format',
+      'json',
+      '-show_format',
+      '-show_streams',
+      filePath,
+    ];
+
+    const proc = spawn('ffprobe', args, { shell: false });
+    let stdout = '';
+    let stderr = '';
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    proc.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    proc.on('error', (err) => {
+      reject(new Error(`Failed to invoke ffprobe: ${err.message}`));
+    });
+
+    proc.on('close', (code) => {
+      if (code !== 0) {
+        reject(new Error(stderr.trim() || 'Uploaded file is not a valid video container.'));
+        return;
+      }
+
+      try {
+        const parsed = JSON.parse(stdout) as {
+          streams?: Array<{
+            codec_type?: string;
+            codec_name?: string;
+            width?: number;
+            height?: number;
+            avg_frame_rate?: string;
+            r_frame_rate?: string;
+          }>;
+          format?: {
+            duration?: string;
+            bit_rate?: string;
+          };
+        };
+
+        const streams = parsed.streams ?? [];
+        const videoStream = streams.find((s) => s.codec_type === 'video');
+        if (!videoStream) {
+          reject(new Error('No valid video track found inside uploaded file.'));
+          return;
+        }
+
+        const audioStream = streams.find((s) => s.codec_type === 'audio');
+        const durationSec = Math.max(0, Number.parseFloat(parsed.format?.duration ?? '0') || 0);
+        const bitRateBps = Number.parseInt(parsed.format?.bit_rate ?? '0', 10) || 0;
+
+        resolve({
+          durationSec: Math.round(durationSec * 10) / 10,
+          width: videoStream.width ?? 0,
+          height: videoStream.height ?? 0,
+          fps: parseFrameRate(videoStream.avg_frame_rate || videoStream.r_frame_rate),
+          videoCodec: videoStream.codec_name ?? 'unknown',
+          audioCodec: audioStream?.codec_name ?? null,
+          hasAudio: Boolean(audioStream),
+          bitrateKbps: Math.round(bitRateBps / 1000),
+        });
+      } catch {
+        reject(new Error('Failed to parse video metadata from ffprobe.'));
+      }
+    });
+  });
+}

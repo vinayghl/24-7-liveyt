@@ -1,0 +1,6 @@
+{
+  "name": "LoopCast Studio",
+  "description": "24/7 Cloud YouTube Live Streaming Platform powered by persistent FFmpeg broadcast workers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
