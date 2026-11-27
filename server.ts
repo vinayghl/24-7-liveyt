@@ -7,12 +7,16 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import multer from 'multer';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  ALLOWED_IMAGE_EXTENSIONS,
+  ALLOWED_IMAGE_MIMES,
   ALLOWED_VIDEO_EXTENSIONS,
   ALLOWED_VIDEO_MIMES,
   DEFAULT_YOUTUBE_RTMP_URL,
   MAX_STORAGE_MB,
+  MAX_THUMBNAIL_BYTES,
   MAX_UPLOAD_MB,
   PORT,
+  THUMBNAILS_DIR,
   VIDEOS_DIR,
   ensureDirectories,
 } from './server/config.ts';
@@ -22,10 +26,12 @@ import {
   getEncryptionMode,
   maskStreamKey,
 } from './server/crypto.ts';
-import { checkBinaryVersion, probeVideoFile } from './server/ffprobe.ts';
+import { checkBinaryVersion, generateVideoThumbnail, probeVideoFile } from './server/ffprobe.ts';
 import { store } from './server/store.ts';
 import { streamManager } from './server/streamManager.ts';
 import {
+  isValidImageFile,
+  resolveSafeThumbnailPath,
   resolveSafeVideoPath,
   validateQualityPreset,
   validateRtmpUrl,
@@ -106,6 +112,102 @@ const upload = multer({
     cb(null, true);
   },
 });
+
+const thumbnailStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    ensureDirectories();
+    cb(null, THUMBNAILS_DIR);
+  },
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const safeExt = ALLOWED_IMAGE_EXTENSIONS.has(ext) ? ext : '.jpg';
+    cb(null, `thumb_${Date.now()}_${crypto.randomUUID().slice(0, 8)}${safeExt}`);
+  },
+});
+
+const thumbnailUpload = multer({
+  storage: thumbnailStorage,
+  limits: {
+    fileSize: MAX_THUMBNAIL_BYTES,
+    files: 1,
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) {
+      cb(new Error('Unsupported image format. Allowed formats: JPG, PNG, WebP.'));
+      return;
+    }
+    if (file.mimetype && !ALLOWED_IMAGE_MIMES.has(file.mimetype.toLowerCase())) {
+      cb(new Error(`Unsupported image MIME type: ${file.mimetype}`));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+function deleteThumbnailFileIfExists(filename: string | null | undefined): void {
+  if (!filename) return;
+  try {
+    const thumbPath = resolveSafeThumbnailPath(filename);
+    if (fs.existsSync(thumbPath)) {
+      fs.unlinkSync(thumbPath);
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+function sendThumbnailFile(
+  res: Response,
+  filename: string,
+  downloadName?: string,
+): boolean {
+  try {
+    const filePath = resolveSafeThumbnailPath(filename);
+    if (!fs.existsSync(filePath)) return false;
+    const ext = path.extname(filename).toLowerCase();
+    const mime =
+      ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Cache-Control', 'no-cache');
+    if (downloadName) {
+      const safeName = downloadName.replace(/[^a-zA-Z0-9._-]/g, '_');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+    }
+    fs.createReadStream(filePath).pipe(res);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function generateAndAttachVideoThumbnail(
+  video: VideoAsset,
+  timestampSec?: number,
+): Promise<VideoAsset> {
+  const videoPath = resolveSafeVideoPath(video.storedFilename);
+  if (!fs.existsSync(videoPath)) {
+    throw new Error('Video file missing on server disk.');
+  }
+
+  const thumbFilename = `thumb_${video.id}_${Date.now()}.jpg`;
+  const thumbPath = resolveSafeThumbnailPath(thumbFilename);
+  const captureTs =
+    typeof timestampSec === 'number' && Number.isFinite(timestampSec)
+      ? Math.max(0, Math.min(Math.max(0, video.durationSec - 0.1), timestampSec))
+      : video.durationSec > 4
+        ? Math.min(3, video.durationSec * 0.1)
+        : Math.max(0, video.durationSec * 0.25);
+
+  await generateVideoThumbnail(videoPath, thumbPath, captureTs);
+  deleteThumbnailFileIfExists(video.thumbnailFilename);
+
+  const updated = store.updateVideo(video.id, {
+    thumbnailFilename: thumbFilename,
+    thumbnailUpdatedAt: new Date().toISOString(),
+  });
+  return updated ?? video;
+}
 
 async function startServer(): Promise<void> {
   await refreshSystemBinaries();
@@ -229,9 +331,15 @@ async function startServer(): Promise<void> {
         };
 
         store.addVideo(video);
+        try {
+          await generateAndAttachVideoThumbnail(video);
+        } catch {
+          // Non-fatal: video still uploads even if frame extraction fails
+        }
+        const refreshed = store.getVideoById(video.id) ?? video;
         broadcastWs({ type: 'videos:updated', payload: store.getVideos() });
         broadcastWs({ type: 'system:updated', payload: buildSystemInfo() });
-        res.status(201).json({ video });
+        res.status(201).json({ video: refreshed });
       } catch (probeErr) {
         fs.unlink(filePath, () => {});
         const message =
@@ -324,6 +432,7 @@ async function startServer(): Promise<void> {
     } catch {
       // ignore missing file cleanup
     }
+    deleteThumbnailFileIfExists(video.thumbnailFilename);
 
     store.deleteVideo(video.id);
     broadcastWs({ type: 'videos:updated', payload: store.getVideos() });
@@ -332,6 +441,72 @@ async function startServer(): Promise<void> {
     }
     broadcastWs({ type: 'system:updated', payload: buildSystemInfo() });
     res.json({ deleted: true });
+  });
+
+  // Video Thumbnails API
+  app.get('/api/videos/:id/thumbnail', (req, res) => {
+    const video = store.getVideoById(req.params.id);
+    if (!video || !video.thumbnailFilename) {
+      res.status(404).json({ error: 'Thumbnail not found.' });
+      return;
+    }
+    const downloadName =
+      req.query.download === '1'
+        ? `${path.parse(video.originalName).name}_thumbnail${path.extname(video.thumbnailFilename)}`
+        : undefined;
+    if (!sendThumbnailFile(res, video.thumbnailFilename, downloadName)) {
+      res.status(404).json({ error: 'Thumbnail file missing on disk.' });
+    }
+  });
+
+  app.post('/api/videos/:id/thumbnail/capture', async (req, res) => {
+    const video = store.getVideoById(req.params.id);
+    if (!video) {
+      res.status(404).json({ error: 'Video not found.' });
+      return;
+    }
+    const rawTs = (req.body as Record<string, unknown>)?.timestampSec;
+    const timestampSec = typeof rawTs === 'number' && Number.isFinite(rawTs) ? rawTs : 1;
+    try {
+      const updated = await generateAndAttachVideoThumbnail(video, timestampSec);
+      broadcastWs({ type: 'videos:updated', payload: store.getVideos() });
+      res.json({ video: updated });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to capture thumbnail frame.',
+      });
+    }
+  });
+
+  app.post('/api/videos/:id/thumbnail', (req, res) => {
+    const video = store.getVideoById(req.params.id);
+    if (!video) {
+      res.status(404).json({ error: 'Video not found.' });
+      return;
+    }
+    thumbnailUpload.single('thumbnail')(req, res, (err) => {
+      if (err) {
+        res.status(400).json({ error: err.message || 'Thumbnail upload failed.' });
+        return;
+      }
+      if (!req.file) {
+        res.status(400).json({ error: 'No image file provided in "thumbnail" field.' });
+        return;
+      }
+      const thumbPath = resolveSafeThumbnailPath(req.file.filename);
+      if (!isValidImageFile(thumbPath)) {
+        fs.unlink(thumbPath, () => {});
+        res.status(400).json({ error: 'Uploaded file is not a valid JPG, PNG, or WebP image.' });
+        return;
+      }
+      deleteThumbnailFileIfExists(video.thumbnailFilename);
+      const updated = store.updateVideo(video.id, {
+        thumbnailFilename: req.file.filename,
+        thumbnailUpdatedAt: new Date().toISOString(),
+      })!;
+      broadcastWs({ type: 'videos:updated', payload: store.getVideos() });
+      res.json({ video: updated });
+    });
   });
 
   // Streams API
@@ -511,9 +686,80 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    deleteThumbnailFileIfExists(existing.thumbnailFilename);
     store.deleteStream(existing.id);
     broadcastWs({ type: 'stream:deleted', payload: { id: existing.id } });
     res.json({ deleted: true });
+  });
+
+  // Stream Thumbnails API
+  app.get('/api/streams/:id/thumbnail', (req, res) => {
+    const stream = store.getStreamById(req.params.id);
+    if (!stream) {
+      res.status(404).json({ error: 'Stream not found.' });
+      return;
+    }
+    const video = stream.videoId ? store.getVideoById(stream.videoId) : undefined;
+    const filename = stream.thumbnailFilename || video?.thumbnailFilename;
+    if (!filename) {
+      res.status(404).json({ error: 'No thumbnail configured for this stream.' });
+      return;
+    }
+    const downloadName =
+      req.query.download === '1'
+        ? `${stream.title}_thumbnail${path.extname(filename)}`
+        : undefined;
+    if (!sendThumbnailFile(res, filename, downloadName)) {
+      res.status(404).json({ error: 'Thumbnail file missing on disk.' });
+    }
+  });
+
+  app.post('/api/streams/:id/thumbnail', (req, res) => {
+    const existing = store.getStreamById(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Stream not found.' });
+      return;
+    }
+    thumbnailUpload.single('thumbnail')(req, res, (err) => {
+      if (err) {
+        res.status(400).json({ error: err.message || 'Thumbnail upload failed.' });
+        return;
+      }
+      if (!req.file) {
+        res.status(400).json({ error: 'No image file provided in "thumbnail" field.' });
+        return;
+      }
+      const thumbPath = resolveSafeThumbnailPath(req.file.filename);
+      if (!isValidImageFile(thumbPath)) {
+        fs.unlink(thumbPath, () => {});
+        res.status(400).json({ error: 'Uploaded file is not a valid JPG, PNG, or WebP image.' });
+        return;
+      }
+      deleteThumbnailFileIfExists(existing.thumbnailFilename);
+      const updated = store.updateStream(existing.id, {
+        thumbnailFilename: req.file.filename,
+        thumbnailUpdatedAt: new Date().toISOString(),
+      })!;
+      const pub = store.toPublicStream(updated);
+      broadcastWs({ type: 'stream:updated', payload: pub });
+      res.json({ stream: pub });
+    });
+  });
+
+  app.delete('/api/streams/:id/thumbnail', (req, res) => {
+    const existing = store.getStreamById(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Stream not found.' });
+      return;
+    }
+    deleteThumbnailFileIfExists(existing.thumbnailFilename);
+    const updated = store.updateStream(existing.id, {
+      thumbnailFilename: null,
+      thumbnailUpdatedAt: new Date().toISOString(),
+    })!;
+    const pub = store.toPublicStream(updated);
+    broadcastWs({ type: 'stream:updated', payload: pub });
+    res.json({ stream: pub });
   });
 
   // Stream Control Actions
@@ -624,6 +870,19 @@ async function startServer(): Promise<void> {
 
   server.listen(PORT, '0.0.0.0', async () => {
     console.log(`LoopCast Studio server running on http://0.0.0.0:${PORT}`);
+    // Backfill thumbnails for any previously uploaded videos
+    for (const v of store.getVideos()) {
+      const hasFile =
+        v.thumbnailFilename && fs.existsSync(resolveSafeThumbnailPath(v.thumbnailFilename));
+      if (!hasFile) {
+        try {
+          await generateAndAttachVideoThumbnail(v);
+        } catch {
+          // ignore if video is missing
+        }
+      }
+    }
+    broadcastWs({ type: 'videos:updated', payload: store.getVideos() });
     await streamManager.bootstrapRecovery();
   });
 

@@ -299,6 +299,56 @@ export function useStreamSocket() {
     [],
   );
 
+  const uploadStreamThumbnail = useCallback(async (streamId: string, file: File) => {
+    const formData = new FormData();
+    formData.append('thumbnail', file);
+    const response = await fetch(`/api/streams/${streamId}/thumbnail`, {
+      method: 'POST',
+      body: formData,
+    });
+    const data = (await response.json().catch(() => ({}))) as {
+      stream?: StreamConfigPublic;
+      error?: string;
+    };
+    if (!response.ok || !data.stream) {
+      throw new Error(data.error || `Upload failed (${response.status})`);
+    }
+    return data.stream;
+  }, []);
+
+  const deleteStreamThumbnail = useCallback(async (streamId: string) => {
+    const res = await apiJson<{ stream: StreamConfigPublic }>(
+      `/api/streams/${streamId}/thumbnail`,
+      { method: 'DELETE' },
+    );
+    return res.stream;
+  }, []);
+
+  const uploadVideoThumbnail = useCallback(async (videoId: string, file: File) => {
+    const formData = new FormData();
+    formData.append('thumbnail', file);
+    const response = await fetch(`/api/videos/${videoId}/thumbnail`, {
+      method: 'POST',
+      body: formData,
+    });
+    const data = (await response.json().catch(() => ({}))) as {
+      video?: VideoAsset;
+      error?: string;
+    };
+    if (!response.ok || !data.video) {
+      throw new Error(data.error || `Upload failed (${response.status})`);
+    }
+    return data.video;
+  }, []);
+
+  const captureVideoThumbnail = useCallback(async (videoId: string, timestampSec: number) => {
+    const res = await apiJson<{ video: VideoAsset }>(`/api/videos/${videoId}/thumbnail/capture`, {
+      method: 'POST',
+      body: JSON.stringify({ timestampSec }),
+    });
+    return res.video;
+  }, []);
+
   return {
     wsState,
     isLoaded,
@@ -318,5 +368,9 @@ export function useStreamSocket() {
     deleteVideo,
     updateSettings,
     uploadVideoWithProgress,
+    uploadStreamThumbnail,
+    deleteStreamThumbnail,
+    uploadVideoThumbnail,
+    captureVideoThumbnail,
   };
 }

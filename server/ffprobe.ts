@@ -127,3 +127,43 @@ export function probeVideoFile(filePath: string): Promise<ProbeMetadata> {
     });
   });
 }
+
+export function generateVideoThumbnail(
+  videoPath: string,
+  outputPath: string,
+  timestampSec = 1,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const safeTs = Math.max(0, Number.isFinite(timestampSec) ? timestampSec : 1);
+    const args = [
+      '-y',
+      '-ss',
+      safeTs.toFixed(2),
+      '-i',
+      videoPath,
+      '-frames:v',
+      '1',
+      '-vf',
+      'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:color=090a0d',
+      '-q:v',
+      '2',
+      outputPath,
+    ];
+
+    const proc = spawn('ffmpeg', args, { shell: false });
+    let stderr = '';
+    proc.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    proc.on('error', (err) => {
+      reject(new Error(`Failed to invoke ffmpeg for thumbnail: ${err.message}`));
+    });
+    proc.on('close', (code) => {
+      if (code !== 0) {
+        reject(new Error(stderr.trim() || 'FFmpeg thumbnail extraction failed.'));
+        return;
+      }
+      resolve();
+    });
+  });
+}

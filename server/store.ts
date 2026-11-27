@@ -36,6 +36,8 @@ export interface StoredStreamRecord {
   lastLiveAt: string | null;
   reconnectCount: number;
   pid: number | null;
+  thumbnailFilename?: string | null;
+  thumbnailUpdatedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -160,6 +162,8 @@ class StoreManager {
       reconnectCount: record.reconnectCount,
       pid: record.pid,
       telemetry: this.liveTelemetry.get(record.id) ?? null,
+      thumbnailFilename: record.thumbnailFilename ?? null,
+      thumbnailUpdatedAt: record.thumbnailUpdatedAt ?? null,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };
@@ -184,6 +188,14 @@ class StoreManager {
 
   public addVideo(video: VideoAsset): VideoAsset {
     this.data.videos.unshift(video);
+    this.persist();
+    return video;
+  }
+
+  public updateVideo(id: string, patch: Partial<VideoAsset>): VideoAsset | undefined {
+    const video = this.getVideoById(id);
+    if (!video) return undefined;
+    Object.assign(video, patch);
     this.persist();
     return video;
   }

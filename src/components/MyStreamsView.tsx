@@ -4,6 +4,7 @@ import type { CreateStreamPayload } from '../hooks/useStreamSocket';
 import type { StreamConfigPublic, VideoAsset, VideoQualityPreset } from '../types/streaming';
 import { computeElapsedSec, formatDuration } from '../utils/format';
 import { StatusIndicator } from './StatusIndicator';
+import { ThumbnailFrame } from './ThumbnailFrame';
 
 interface MyStreamsViewProps {
   streams: StreamConfigPublic[];
@@ -108,7 +109,7 @@ export function MyStreamsView({
         </button>
       </div>
 
-      {/* Streams Table / List */}
+      {/* Streams Table */}
       <div className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#111318]">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
@@ -130,19 +131,37 @@ export function MyStreamsView({
                   stream.status === 'CONNECTING' ||
                   stream.status === 'RECONNECTING';
                 const uptime = isActive ? computeElapsedSec(stream.startedAt, nowMs) : 0;
+                const thumbSrc = stream.thumbnailFilename
+                  ? `/api/streams/${stream.id}/thumbnail?v=${encodeURIComponent(stream.thumbnailUpdatedAt || '')}`
+                  : video?.thumbnailFilename
+                    ? `/api/videos/${video.id}/thumbnail?v=${encodeURIComponent(video.thumbnailUpdatedAt || '')}`
+                    : null;
 
                 return (
                   <tr key={stream.id} className="hover:bg-white/[0.02] transition-colors">
                     <td className="px-4 py-3.5">
-                      <div className="font-medium text-zinc-100">{stream.title}</div>
-                      <div className="text-xs text-zinc-500 font-mono mt-0.5">
-                        {stream.hasStreamKey ? stream.maskedStreamKey : 'No stream key'}
+                      <div className="flex items-center gap-3">
+                        <ThumbnailFrame
+                          src={thumbSrc}
+                          alt={stream.title}
+                          className="h-11 w-20 shrink-0 rounded-md"
+                          iconClassName="h-4 w-4 text-zinc-600"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-medium text-zinc-100 truncate">{stream.title}</div>
+                          <div className="text-xs text-zinc-500 font-mono mt-0.5">
+                            {stream.hasStreamKey ? stream.maskedStreamKey : 'No stream key'}
+                          </div>
+                        </div>
                       </div>
                     </td>
                     <td className="px-4 py-3.5">
                       <StatusIndicator status={stream.status} size="sm" />
                       {stream.lastError && stream.status === 'ERROR' && (
-                        <p className="mt-1 max-w-[220px] truncate text-[11px] text-red-400" title={stream.lastError}>
+                        <p
+                          className="mt-1 max-w-[220px] truncate text-[11px] text-red-400"
+                          title={stream.lastError}
+                        >
                           {stream.lastError}
                         </p>
                       )}
@@ -156,10 +175,10 @@ export function MyStreamsView({
                         {stream.loop ? '24/7 Loop' : 'Play once'}
                       </div>
                     </td>
-                    <td className="px-4 py-3.5 font-mono text-xs text-zinc-300">
+                    <td className="px-4 py-3.5 font-mono text-xs text-zinc-300 whitespace-nowrap">
                       {stream.quality.toUpperCase()} · {stream.fps} FPS
                     </td>
-                    <td className="px-4 py-3.5 text-right font-mono text-xs text-zinc-200 tabular-nums">
+                    <td className="px-4 py-3.5 text-right font-mono text-xs text-zinc-200 tabular-nums whitespace-nowrap">
                       {isActive ? formatDuration(uptime) : '—'}
                     </td>
                     <td className="px-4 py-3.5">
@@ -286,7 +305,7 @@ export function MyStreamsView({
 
               <div>
                 <label className="block text-xs font-medium text-zinc-300 mb-1.5">
-                  YouTube RTMP Server URL
+                  YouTube Ingest URL (RTMPS Recommended)
                 </label>
                 <input
                   type="text"

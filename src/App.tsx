@@ -51,6 +51,10 @@ export default function App() {
     deleteVideo,
     updateSettings,
     uploadVideoWithProgress,
+    uploadStreamThumbnail,
+    deleteStreamThumbnail,
+    uploadVideoThumbnail,
+    captureVideoThumbnail,
   } = useStreamSocket();
 
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
@@ -252,6 +256,8 @@ export default function App() {
                   onRestartStream={restartStream}
                   onClearLogs={clearLogs}
                   onUploadVideo={uploadVideoWithProgress}
+                  onUploadStreamThumbnail={uploadStreamThumbnail}
+                  onDeleteStreamThumbnail={deleteStreamThumbnail}
                   onNotify={notify}
                 />
               )}
@@ -287,6 +293,8 @@ export default function App() {
                   onSelectForStream={async (streamId, vidId) => {
                     await updateStreamConfig(streamId, { videoId: vidId });
                   }}
+                  onUploadVideoThumbnail={uploadVideoThumbnail}
+                  onCaptureVideoThumbnail={captureVideoThumbnail}
                   onNotify={notify}
                 />
               )}

@@ -5,6 +5,7 @@ export const ROOT_DIR = process.cwd();
 export const DATA_DIR = path.resolve(ROOT_DIR, 'data');
 export const STORAGE_DIR = path.resolve(ROOT_DIR, 'storage');
 export const VIDEOS_DIR = path.resolve(STORAGE_DIR, 'videos');
+export const THUMBNAILS_DIR = path.resolve(STORAGE_DIR, 'thumbnails');
 export const STORE_FILE = path.resolve(DATA_DIR, 'store.json');
 export const MASTER_KEY_FILE = path.resolve(DATA_DIR, '.master.key');
 
@@ -17,6 +18,7 @@ const parsePositiveInt = (raw: string | undefined, fallback: number): number => 
 export const PORT = parsePositiveInt(process.env.PORT, 3000);
 export const MAX_UPLOAD_MB = parsePositiveInt(process.env.MAX_UPLOAD_MB, 2048);
 export const MAX_STORAGE_MB = parsePositiveInt(process.env.MAX_STORAGE_MB, 10240);
+export const MAX_THUMBNAIL_BYTES = 10 * 1024 * 1024;
 
 export const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv']);
 export const ALLOWED_VIDEO_MIMES = new Set([
@@ -27,9 +29,13 @@ export const ALLOWED_VIDEO_MIMES = new Set([
   'application/octet-stream',
 ]);
 
+export const ALLOWED_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+export const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
 export const DEFAULT_YOUTUBE_RTMP_URL = 'rtmps://a.rtmps.youtube.com/live2';
 
 export function ensureDirectories(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(VIDEOS_DIR, { recursive: true });
+  fs.mkdirSync(THUMBNAILS_DIR, { recursive: true });
 }

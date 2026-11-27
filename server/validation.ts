@@ -1,6 +1,7 @@
+import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { VIDEOS_DIR } from './config.ts';
+import { THUMBNAILS_DIR, VIDEOS_DIR } from './config.ts';
 import type { VideoQualityPreset } from '../src/types/streaming.ts';
 
 function isPrivateOrLoopbackIp(ip: string): boolean {
@@ -101,4 +102,49 @@ export function resolveSafeVideoPath(storedFilename: string): string {
     throw new Error('Path traversal rejected.');
   }
   return resolved;
+}
+
+export function resolveSafeThumbnailPath(storedFilename: string): string {
+  if (!storedFilename || path.basename(storedFilename) !== storedFilename) {
+    throw new Error('Invalid thumbnail filename.');
+  }
+  const resolved = path.resolve(THUMBNAILS_DIR, storedFilename);
+  if (!resolved.startsWith(THUMBNAILS_DIR + path.sep)) {
+    throw new Error('Path traversal rejected.');
+  }
+  return resolved;
+}
+
+export function isValidImageFile(filePath: string): boolean {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(12);
+    const bytesRead = fs.readSync(fd, buf, 0, 12, 0);
+    fs.closeSync(fd);
+    if (bytesRead < 4) return false;
+
+    // JPEG: FF D8 FF
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return true;
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+      bytesRead >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47
+    ) {
+      return true;
+    }
+    // WebP: RIFF....WEBP
+    if (
+      bytesRead >= 12 &&
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }

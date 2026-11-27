@@ -16,6 +16,8 @@ export interface VideoAsset {
   audioCodec: string | null;
   hasAudio: boolean;
   bitrateKbps: number;
+  thumbnailFilename?: string | null;
+  thumbnailUpdatedAt?: string | null;
   uploadedAt: string;
 }
 
@@ -56,6 +58,8 @@ export interface StreamConfigPublic {
   reconnectCount: number;
   pid: number | null;
   telemetry: StreamTelemetry | null;
+  thumbnailFilename?: string | null;
+  thumbnailUpdatedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
