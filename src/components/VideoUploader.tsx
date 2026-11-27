@@ -15,7 +15,8 @@ interface VideoUploaderProps {
   onUploaded?: (video: VideoAsset) => void;
 }
 
-const ALLOWED_EXT_REGEX = /\.(mp4|mov|mkv)$/i;
+const ALLOWED_EXT_REGEX = /\.(mp4|mov|mkv|m4v)$/i;
+const ALLOWED_MIME_PREFIXES = ['video/mp4', 'video/quicktime', 'video/x-matroska', 'video/matroska', 'video/x-m4v'];
 
 export function VideoUploader({
   maxUploadBytes,
@@ -39,8 +40,16 @@ export function VideoUploader({
     setError(null);
     setSuccessMsg(null);
 
-    if (!ALLOWED_EXT_REGEX.test(file.name)) {
+    const mimeLower = (file.type || '').toLowerCase();
+    const isAllowedExt = ALLOWED_EXT_REGEX.test(file.name);
+    const isAllowedMime = ALLOWED_MIME_PREFIXES.some((m) => mimeLower.startsWith(m));
+    if (!isAllowedExt && !isAllowedMime) {
       setError('Unsupported format. Please select an MP4, MOV, or MKV video file.');
+      return;
+    }
+
+    if (file.size <= 0) {
+      setError('Selected video file is empty or unreadable.');
       return;
     }
 
@@ -175,7 +184,7 @@ export function VideoUploader({
                   {compact ? 'Upload MP4, MOV, or MKV' : 'Drop a video file here, or browse'}
                 </p>
                 <p className="text-xs text-zinc-500">
-                  MP4, MOV, MKV · Resumable 4 MB chunks · Max {formatBytes(maxUploadBytes)}
+                  MP4, MOV, MKV · Resumable 2 MB chunks · Max {formatBytes(maxUploadBytes)}
                 </p>
               </div>
             </div>

@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -27,7 +28,12 @@ import {
   getEncryptionMode,
   maskStreamKey,
 } from './server/crypto.ts';
-import { checkBinaryVersion, generateVideoThumbnail, probeVideoFile } from './server/ffprobe.ts';
+import {
+  checkBinaryVersion,
+  generateVideoThumbnail,
+  prepareYoutubeThumbnailBuffer,
+  probeVideoFile,
+} from './server/ffprobe.ts';
 import { store } from './server/store.ts';
 import { streamManager } from './server/streamManager.ts';
 import {
@@ -210,15 +216,77 @@ async function generateAndAttachVideoThumbnail(
   return updated ?? video;
 }
 
-async function startServer(): Promise<void> {
-  await refreshSystemBinaries();
+function extractBearerToken(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || typeof header !== 'string') return null;
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : null;
+}
 
+function extractYoutubeVideoId(rawInput: string): string | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+  if (/^[A-Za-z0-9_-]{11}$/.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    const vParam = parsed.searchParams.get('v');
+    if (vParam && /^[A-Za-z0-9_-]{11}$/.test(vParam)) return vParam;
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    const last = segments[segments.length - 1];
+    if (last && /^[A-Za-z0-9_-]{11}$/.test(last)) return last;
+  } catch {
+    // not a URL
+  }
+  return null;
+}
+
+function formatYoutubeApiError(status: number, bodyText: string): string {
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: {
+        message?: string;
+        errors?: Array<{ reason?: string; message?: string }>;
+      };
+    };
+    const reason = parsed.error?.errors?.[0]?.reason;
+    const msg = parsed.error?.message || parsed.error?.errors?.[0]?.message;
+    if (reason === 'accessNotConfigured') {
+      return 'YouTube Data API v3 is not enabled yet for this Google Cloud project. Enable YouTube Data API v3 in Google Cloud Console or download the 1280×720 image for YouTube Studio.';
+    }
+    if (reason === 'liveStreamingNotEnabled') {
+      return 'Live streaming is not enabled on this YouTube channel yet.';
+    }
+    if (reason === 'forbidden' || status === 403) {
+      return msg || 'Permission denied updating thumbnail on YouTube. Make sure you own this live broadcast and custom thumbnails are verified on your YouTube channel.';
+    }
+    if (msg) return msg;
+  } catch {
+    // ignore JSON parse failure
+  }
+  return `YouTube API request failed (HTTP ${status}).`;
+}
+
+async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: '1mb' }));
 
   const server = http.createServer(app);
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.requestTimeout = 0;
   const wss = new WebSocketServer({ server, path: '/ws' });
+  const wsAlive = new WeakMap<WebSocket, boolean>();
 
   function broadcastWs(event: WsServerEvent): void {
     const encoded = JSON.stringify(event);
@@ -230,6 +298,11 @@ async function startServer(): Promise<void> {
   }
 
   wss.on('connection', (ws) => {
+    wsAlive.set(ws, true);
+    ws.on('pong', () => {
+      wsAlive.set(ws, true);
+    });
+
     const initPayload: WsServerEvent = {
       type: 'init',
       payload: {
@@ -243,6 +316,32 @@ async function startServer(): Promise<void> {
     };
     ws.send(JSON.stringify(initPayload));
   });
+
+  const wsHeartbeatTimer = setInterval(() => {
+    for (const client of wss.clients) {
+      if (wsAlive.get(client) === false) {
+        client.terminate();
+        continue;
+      }
+      wsAlive.set(client, false);
+      if (client.readyState === WebSocket.OPEN) {
+        client.ping();
+      }
+    }
+  }, 25_000);
+  wsHeartbeatTimer.unref();
+
+  const rawAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  const validAppUrl =
+    /^https?:\/\//i.test(rawAppUrl) && !rawAppUrl.includes('MY_APP_URL') ? rawAppUrl : null;
+
+  const cloudKeepaliveTimer = setInterval(() => {
+    if (!streamManager.hasRunningStreams() || !validAppUrl) return;
+    void fetch(`${validAppUrl}/api/health?keepalive=server`, {
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => {});
+  }, 240_000);
+  cloudKeepaliveTimer.unref();
 
   streamManager.on('stream:updated', (stream) => {
     broadcastWs({ type: 'stream:updated', payload: stream });
@@ -258,9 +357,24 @@ async function startServer(): Promise<void> {
     broadcastWs({ type: 'history:updated', payload: history });
   });
 
-  // Health & System
+  // Health, Bootstrap & System
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, ffmpeg: cachedFfmpegInfo.available });
+    res.json({
+      ok: true,
+      ffmpeg: cachedFfmpegInfo.available,
+      activeWorkers: streamManager.getActiveWorkerCount(),
+    });
+  });
+
+  app.get('/api/bootstrap', (_req, res) => {
+    res.json({
+      streams: store.getPublicStreams(),
+      videos: store.getVideos(),
+      history: store.getHistory(),
+      settings: store.getSettings(),
+      logsByStream: streamManager.getAllLogsMap(),
+      system: buildSystemInfo(),
+    });
   });
 
   app.get('/api/system/info', (_req, res) => {
@@ -363,6 +477,48 @@ async function startServer(): Promise<void> {
 
   const activeChunkUploads = new Map<string, ChunkUploadSession>();
 
+  const getChunkSession = (uploadId: string): ChunkUploadSession | undefined => {
+    const cached = activeChunkUploads.get(uploadId);
+    if (cached) return cached;
+    if (!/^[a-zA-Z0-9_-]+$/.test(uploadId)) return undefined;
+    try {
+      const metaPath = resolveSafeVideoPath(`.meta_${uploadId}.json`);
+      if (!fs.existsSync(metaPath)) return undefined;
+      const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ChunkUploadSession;
+      activeChunkUploads.set(uploadId, parsed);
+      return parsed;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const saveChunkSession = async (session: ChunkUploadSession): Promise<void> => {
+    activeChunkUploads.set(session.id, session);
+    const metaPath = resolveSafeVideoPath(`.meta_${session.id}.json`);
+    await fs.promises.writeFile(metaPath, JSON.stringify(session), 'utf8');
+  };
+
+  const removeChunkSession = (uploadId: string): void => {
+    activeChunkUploads.delete(uploadId);
+    try {
+      const metaPath = resolveSafeVideoPath(`.meta_${uploadId}.json`);
+      fs.unlink(metaPath, () => {});
+    } catch {
+      // ignore
+    }
+  };
+
+  const resolveUploadVideoExt = (rawFilename: string, mimeType: string): string | null => {
+    const rawExt = path.extname(rawFilename).toLowerCase();
+    if (ALLOWED_VIDEO_EXTENSIONS.has(rawExt)) return rawExt;
+    if (rawExt === '.m4v') return '.mp4';
+    const lowerMime = mimeType.toLowerCase();
+    if (lowerMime.includes('mp4') || lowerMime.includes('m4v')) return '.mp4';
+    if (lowerMime.includes('quicktime')) return '.mov';
+    if (lowerMime.includes('matroska')) return '.mkv';
+    return null;
+  };
+
   app.post('/api/videos/upload/init', async (req, res) => {
     const body = req.body as Record<string, unknown>;
     const rawFilename = typeof body.filename === 'string' ? body.filename : '';
@@ -374,8 +530,8 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const ext = path.extname(rawFilename).toLowerCase();
-    if (!ALLOWED_VIDEO_EXTENSIONS.has(ext)) {
+    const ext = resolveUploadVideoExt(rawFilename, mimeType);
+    if (!ext) {
       res.status(400).json({ error: 'Unsupported video format. Allowed formats: MP4, MOV, MKV.' });
       return;
     }
@@ -403,14 +559,16 @@ async function startServer(): Promise<void> {
     const uploadId = `up_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
     const tempFilename = `.tmp_${uploadId}${ext}`;
     const tempPath = resolveSafeVideoPath(tempFilename);
+    const baseName = path.basename(rawFilename).slice(0, 180);
+    const safeOriginalName = path.extname(baseName) ? baseName : `${baseName}${ext}`;
 
     try {
       ensureDirectories();
       const fh = await fs.promises.open(tempPath, 'w');
       await fh.close();
-      activeChunkUploads.set(uploadId, {
+      await saveChunkSession({
         id: uploadId,
-        originalName: path.basename(rawFilename).slice(0, 180),
+        originalName: safeOriginalName,
         mimeType,
         ext,
         tempFilename,
@@ -423,6 +581,7 @@ async function startServer(): Promise<void> {
       });
     } catch (err) {
       fs.unlink(tempPath, () => {});
+      removeChunkSession(uploadId);
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to initialize upload storage.',
       });
@@ -431,9 +590,9 @@ async function startServer(): Promise<void> {
 
   app.put(
     '/api/videos/upload/:uploadId/chunk',
-    express.raw({ type: 'application/octet-stream', limit: '8mb' }),
+    express.raw({ type: () => true, limit: '8mb' }),
     async (req, res) => {
-      const session = activeChunkUploads.get(req.params.uploadId);
+      const session = getChunkSession(req.params.uploadId);
       if (!session) {
         res.status(404).json({ error: 'Upload session expired or not found.' });
         return;
@@ -475,7 +634,7 @@ async function startServer(): Promise<void> {
   );
 
   app.post('/api/videos/upload/:uploadId/complete', async (req, res) => {
-    const session = activeChunkUploads.get(req.params.uploadId);
+    const session = getChunkSession(req.params.uploadId);
     if (!session) {
       res.status(404).json({ error: 'Upload session expired or not found.' });
       return;
@@ -494,7 +653,7 @@ async function startServer(): Promise<void> {
       }
 
       await fs.promises.rename(tempPath, finalPath);
-      activeChunkUploads.delete(session.id);
+      removeChunkSession(session.id);
 
       const meta = await probeVideoFile(finalPath);
       const video: VideoAsset = {
@@ -515,17 +674,20 @@ async function startServer(): Promise<void> {
       };
 
       store.addVideo(video);
-      try {
-        await generateAndAttachVideoThumbnail(video);
-      } catch {
-        // Non-fatal if frame extraction fails
-      }
-      const refreshed = store.getVideoById(video.id) ?? video;
       broadcastWs({ type: 'videos:updated', payload: store.getVideos() });
       broadcastWs({ type: 'system:updated', payload: buildSystemInfo() });
-      res.status(201).json({ video: refreshed });
+      res.status(201).json({ video });
+
+      // Generate thumbnail asynchronously so large uploads complete instantaneously
+      void generateAndAttachVideoThumbnail(video)
+        .then(() => {
+          broadcastWs({ type: 'videos:updated', payload: store.getVideos() });
+        })
+        .catch(() => {
+          // Non-fatal if frame extraction fails
+        });
     } catch (err) {
-      activeChunkUploads.delete(session.id);
+      removeChunkSession(session.id);
       fs.unlink(tempPath, () => {});
       fs.unlink(finalPath, () => {});
       res.status(400).json({
@@ -535,9 +697,9 @@ async function startServer(): Promise<void> {
   });
 
   app.delete('/api/videos/upload/:uploadId', (req, res) => {
-    const session = activeChunkUploads.get(req.params.uploadId);
+    const session = getChunkSession(req.params.uploadId);
     if (session) {
-      activeChunkUploads.delete(session.id);
+      removeChunkSession(session.id);
       try {
         const tempPath = resolveSafeVideoPath(session.tempFilename);
         fs.unlink(tempPath, () => {});
@@ -598,15 +760,175 @@ async function startServer(): Promise<void> {
         'Content-Length': chunkSize,
         'Content-Type': contentType,
       });
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(filePath, { start, end });
+      res.on('close', () => stream.destroy());
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      stream.pipe(res);
     } else {
       res.writeHead(200, {
         'Accept-Ranges': 'bytes',
         'Content-Length': total,
         'Content-Type': contentType,
       });
-      fs.createReadStream(filePath).pipe(res);
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(filePath);
+      res.on('close', () => stream.destroy());
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      stream.pipe(res);
     }
+  });
+
+  // Universal browser-compatible fragmented MP4 preview for MKV, HEVC, 10-bit, ProRes, or AC3/PCM files
+  app.get('/api/videos/:id/preview', (req, res) => {
+    const video = store.getVideoById(req.params.id);
+    if (!video) {
+      res.status(404).json({ error: 'Video not found.' });
+      return;
+    }
+
+    let filePath: string;
+    try {
+      filePath = resolveSafeVideoPath(video.storedFilename);
+    } catch {
+      res.status(400).json({ error: 'Invalid video path.' });
+      return;
+    }
+
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Video file missing on server disk.' });
+      return;
+    }
+
+    if (req.method === 'HEAD') {
+      res.writeHead(200, {
+        'Content-Type': 'video/mp4',
+        'Cache-Control': 'no-store',
+      });
+      res.end();
+      return;
+    }
+
+    const args = ['-hide_banner', '-loglevel', 'error', '-i', filePath];
+    if (!video.hasAudio) {
+      args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+      args.push('-map', '0:v:0', '-map', '1:a:0', '-shortest');
+    } else {
+      args.push('-map', '0:v:0', '-map', '0:a:0?');
+    }
+
+    args.push(
+      '-vf',
+      "scale='min(1280\\,iw)':-2,pad='ceil(iw/2)*2':'ceil(ih/2)*2',format=yuv420p",
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-tune',
+      'zerolatency',
+      '-profile:v',
+      'main',
+      '-level',
+      '4.1',
+      '-crf',
+      '25',
+      '-g',
+      '30',
+      '-keyint_min',
+      '30',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      '-ar',
+      '44100',
+      '-ac',
+      '2',
+      '-movflags',
+      'frag_keyframe+empty_moov+default_base_moof',
+      '-f',
+      'mp4',
+      'pipe:1',
+    );
+
+    const proc = spawn('ffmpeg', args, {
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let headersSent = false;
+    let clientClosed = false;
+    let stderr = '';
+
+    const stopProc = () => {
+      clientClosed = true;
+      if (!proc.killed) {
+        proc.kill('SIGTERM');
+        setTimeout(() => {
+          if (!proc.killed) proc.kill('SIGKILL');
+        }, 1200);
+      }
+    };
+
+    req.on('close', stopProc);
+    res.on('close', stopProc);
+
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < 2048) {
+        stderr += chunk.toString('utf8');
+      }
+    });
+
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      if (clientClosed) return;
+      if (!headersSent) {
+        headersSent = true;
+        res.writeHead(200, {
+          'Content-Type': 'video/mp4',
+          'Cache-Control': 'no-store',
+        });
+      }
+      if (!res.write(chunk)) {
+        proc.stdout?.pause();
+      }
+    });
+
+    res.on('drain', () => {
+      if (!clientClosed) {
+        proc.stdout?.resume();
+      }
+    });
+
+    proc.on('error', (err) => {
+      if (!headersSent && !clientClosed) {
+        headersSent = true;
+        res.status(500).json({ error: `Failed to start FFmpeg preview: ${err.message}` });
+      }
+    });
+
+    proc.on('close', (code) => {
+      if (clientClosed) return;
+      if (!headersSent) {
+        headersSent = true;
+        res.status(500).json({
+          error: stderr.trim() || `FFmpeg preview failed (code ${code ?? 'unknown'}).`,
+        });
+        return;
+      }
+      res.end();
+    });
   });
 
   app.delete('/api/videos/:id', (req, res) => {
@@ -856,6 +1178,22 @@ async function startServer(): Promise<void> {
     if (typeof body.autoReconnect === 'boolean') {
       patch.autoReconnect = body.autoReconnect;
     }
+    if (body.youtubeBroadcastId === null) {
+      patch.youtubeBroadcastId = null;
+      patch.youtubeBroadcastTitle = null;
+    } else if (typeof body.youtubeBroadcastId === 'string') {
+      const parsedId = extractYoutubeVideoId(body.youtubeBroadcastId);
+      if (!parsedId) {
+        res.status(400).json({ error: 'Invalid YouTube Broadcast / Video ID or URL.' });
+        return;
+      }
+      patch.youtubeBroadcastId = parsedId;
+      if (typeof body.youtubeBroadcastTitle === 'string') {
+        patch.youtubeBroadcastTitle = body.youtubeBroadcastTitle.trim().slice(0, 120) || null;
+      }
+    } else if (typeof body.youtubeBroadcastTitle === 'string') {
+      patch.youtubeBroadcastTitle = body.youtubeBroadcastTitle.trim().slice(0, 120) || null;
+    }
 
     patch.lastError = null;
     if (existing.status === 'ERROR') {
@@ -959,6 +1297,167 @@ async function startServer(): Promise<void> {
     const pub = store.toPublicStream(updated);
     broadcastWs({ type: 'stream:updated', payload: pub });
     res.json({ stream: pub });
+  });
+
+  // YouTube Data API v3 Proxy (uses client-provided Google OAuth Bearer token)
+  app.get('/api/youtube/broadcasts', async (req, res) => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Sign in with Google to access your YouTube broadcasts.' });
+      return;
+    }
+
+    try {
+      const ytUrl =
+        'https://www.googleapis.com/youtube/v3/liveBroadcasts?part=id,snippet,status&mine=true&maxResults=25';
+      const ytRes = await fetch(ytUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const bodyText = await ytRes.text();
+      if (!ytRes.ok) {
+        res.status(ytRes.status).json({ error: formatYoutubeApiError(ytRes.status, bodyText) });
+        return;
+      }
+
+      const data = JSON.parse(bodyText) as {
+        items?: Array<{
+          id?: string;
+          snippet?: {
+            title?: string;
+            scheduledStartTime?: string;
+            thumbnails?: { medium?: { url?: string }; default?: { url?: string } };
+          };
+          status?: { lifeCycleStatus?: string };
+        }>;
+      };
+
+      const orderRank: Record<string, number> = {
+        live: 0,
+        testing: 1,
+        ready: 2,
+        liveStarting: 3,
+        created: 4,
+        complete: 5,
+        revoked: 6,
+      };
+
+      const broadcasts = (data.items ?? [])
+        .filter((item) => Boolean(item.id))
+        .map((item) => ({
+          id: item.id!,
+          title: item.snippet?.title || 'Untitled YouTube Broadcast',
+          lifeCycleStatus: item.status?.lifeCycleStatus || 'unknown',
+          scheduledStartTime: item.snippet?.scheduledStartTime ?? null,
+          thumbnailUrl:
+            item.snippet?.thumbnails?.medium?.url ||
+            item.snippet?.thumbnails?.default?.url ||
+            null,
+        }))
+        .sort(
+          (a, b) =>
+            (orderRank[a.lifeCycleStatus] ?? 99) - (orderRank[b.lifeCycleStatus] ?? 99),
+        );
+
+      res.json({ broadcasts });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed to reach YouTube Data API.',
+      });
+    }
+  });
+
+  app.post('/api/streams/:id/youtube-thumbnail', async (req, res) => {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Sign in with Google before pushing a thumbnail to YouTube.' });
+      return;
+    }
+
+    const stream = store.getStreamById(req.params.id);
+    if (!stream) {
+      res.status(404).json({ error: 'Stream not found.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawBroadcast =
+      typeof body.broadcastId === 'string' && body.broadcastId.trim()
+        ? body.broadcastId.trim()
+        : stream.youtubeBroadcastId || '';
+
+    const broadcastId = extractYoutubeVideoId(rawBroadcast);
+    if (!broadcastId) {
+      res.status(400).json({
+        error: 'Select a YouTube Live broadcast or enter a valid YouTube Video/Broadcast ID.',
+      });
+      return;
+    }
+
+    const video = stream.videoId ? store.getVideoById(stream.videoId) : undefined;
+    const filename = stream.thumbnailFilename || video?.thumbnailFilename;
+    if (!filename) {
+      res.status(400).json({
+        error: 'No thumbnail configured yet. Upload a thumbnail image or select a video first.',
+      });
+      return;
+    }
+
+    let thumbPath: string;
+    try {
+      thumbPath = resolveSafeThumbnailPath(filename);
+    } catch {
+      res.status(400).json({ error: 'Invalid thumbnail path.' });
+      return;
+    }
+
+    if (!fs.existsSync(thumbPath)) {
+      res.status(404).json({ error: 'Thumbnail file missing on disk.' });
+      return;
+    }
+
+    try {
+      const prepared = await prepareYoutubeThumbnailBuffer(thumbPath);
+      const uploadUrl = `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(
+        broadcastId,
+      )}&uploadType=media`;
+
+      const ytRes = await fetch(uploadUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': prepared.mimeType,
+          'Content-Length': String(prepared.buffer.length),
+        },
+        body: new Uint8Array(prepared.buffer),
+      });
+
+      const responseText = await ytRes.text();
+      if (!ytRes.ok) {
+        res
+          .status(ytRes.status)
+          .json({ error: formatYoutubeApiError(ytRes.status, responseText) });
+        return;
+      }
+
+      const broadcastTitle =
+        typeof body.broadcastTitle === 'string' && body.broadcastTitle.trim()
+          ? body.broadcastTitle.trim().slice(0, 120)
+          : stream.youtubeBroadcastTitle ?? null;
+
+      const updated = store.updateStream(stream.id, {
+        youtubeBroadcastId: broadcastId,
+        youtubeBroadcastTitle: broadcastTitle,
+        youtubeThumbSyncedAt: new Date().toISOString(),
+      })!;
+
+      const pub = store.toPublicStream(updated);
+      broadcastWs({ type: 'stream:updated', payload: pub });
+      res.json({ stream: pub });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to push thumbnail to YouTube.',
+      });
+    }
   });
 
   // Stream Control Actions
@@ -1069,6 +1568,14 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
+    app.use(
+      '/assets',
+      express.static(path.resolve(distDir, 'assets'), {
+        maxAge: '7d',
+        immutable: true,
+        index: false,
+      }),
+    );
     app.use(express.static(distDir, { maxAge: '1h', index: false }));
     app.get('*', (req, res) => {
       if (req.path.startsWith('/api/') || req.path.startsWith('/assets/')) {
@@ -1079,6 +1586,7 @@ async function startServer(): Promise<void> {
         res.status(500).send('Application build missing. Run npm run build.');
         return;
       }
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(distIndex);
     });
   }
@@ -1087,10 +1595,13 @@ async function startServer(): Promise<void> {
     console.log(
       `LoopCast Studio server running on http://0.0.0.0:${PORT} (${isDevRuntime ? 'dev' : 'production'})`,
     );
+    void refreshSystemBinaries().then(() => {
+      broadcastWs({ type: 'system:updated', payload: buildSystemInfo() });
+    });
     // Clean up any stale temporary upload files left from prior restarts
     try {
       for (const entry of fs.readdirSync(VIDEOS_DIR)) {
-        if (entry.startsWith('.tmp_')) {
+        if (entry.startsWith('.tmp_') || entry.startsWith('.meta_')) {
           fs.unlink(path.join(VIDEOS_DIR, entry), () => {});
         }
       }
@@ -1111,9 +1622,12 @@ async function startServer(): Promise<void> {
     }
     broadcastWs({ type: 'videos:updated', payload: store.getVideos() });
     await streamManager.bootstrapRecovery();
+    streamManager.startSupervisor();
   });
 
   const handleShutdown = () => {
+    clearInterval(wsHeartbeatTimer);
+    clearInterval(cloudKeepaliveTimer);
     streamManager.shutdownForServerRestart();
     server.close(() => {
       process.exit(0);

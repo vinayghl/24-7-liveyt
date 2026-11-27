@@ -167,3 +167,65 @@ export function generateVideoThumbnail(
     });
   });
 }
+
+export async function prepareYoutubeThumbnailBuffer(
+  imagePath: string,
+): Promise<{ buffer: Buffer; mimeType: 'image/jpeg' | 'image/png' }> {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const maxBytes = 2 * 1024 * 1024;
+  const ext = path.extname(imagePath).toLowerCase();
+  const stat = fs.statSync(imagePath);
+
+  if ((ext === '.jpg' || ext === '.jpeg' || ext === '.png') && stat.size <= maxBytes) {
+    return {
+      buffer: fs.readFileSync(imagePath),
+      mimeType: ext === '.png' ? 'image/png' : 'image/jpeg',
+    };
+  }
+
+  // Convert WebP or oversized images to <=2 MB 1280x720 JPEG via FFmpeg
+  for (const quality of ['2', '5', '8']) {
+    const buffer = await new Promise<Buffer>((resolve, reject) => {
+      const args = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        imagePath,
+        '-frames:v',
+        '1',
+        '-vf',
+        'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:color=090a0d',
+        '-q:v',
+        quality,
+        '-f',
+        'image2pipe',
+        '-vcodec',
+        'mjpeg',
+        'pipe:1',
+      ];
+      const proc = spawn('ffmpeg', args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+      const chunks: Buffer[] = [];
+      let stderr = '';
+      proc.stdout?.on('data', (c: Buffer) => chunks.push(c));
+      proc.stderr?.on('data', (c: Buffer) => {
+        stderr += c.toString('utf8');
+      });
+      proc.on('error', (err) => reject(new Error(`Failed to prepare thumbnail: ${err.message}`)));
+      proc.on('close', (code) => {
+        if (code !== 0) {
+          reject(new Error(stderr.trim() || 'Failed to encode JPEG thumbnail for YouTube.'));
+          return;
+        }
+        resolve(Buffer.concat(chunks));
+      });
+    });
+
+    if (buffer.length <= maxBytes || quality === '8') {
+      return { buffer, mimeType: 'image/jpeg' };
+    }
+  }
+
+  throw new Error('Thumbnail could not be compressed under YouTube 2 MB limit.');
+}

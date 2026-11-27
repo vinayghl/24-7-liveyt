@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ExternalLink, Play, Plus, Repeat, RotateCw, Square, Trash2, X } from 'lucide-react';
 import type { CreateStreamPayload } from '../hooks/useStreamSocket';
 import type { StreamConfigPublic, VideoAsset, VideoQualityPreset } from '../types/streaming';
+import { apiUrl } from '../utils/backendUrl';
 import { computeElapsedSec, formatDuration } from '../utils/format';
 import { StatusIndicator } from './StatusIndicator';
 import { ThumbnailFrame } from './ThumbnailFrame';
@@ -132,9 +133,9 @@ export function MyStreamsView({
                   stream.status === 'RECONNECTING';
                 const uptime = isActive ? computeElapsedSec(stream.startedAt, nowMs) : 0;
                 const thumbSrc = stream.thumbnailFilename
-                  ? `/api/streams/${stream.id}/thumbnail?v=${encodeURIComponent(stream.thumbnailUpdatedAt || '')}`
+                  ? apiUrl(`/api/streams/${stream.id}/thumbnail?v=${encodeURIComponent(stream.thumbnailUpdatedAt || '')}`)
                   : video?.thumbnailFilename
-                    ? `/api/videos/${video.id}/thumbnail?v=${encodeURIComponent(video.thumbnailUpdatedAt || '')}`
+                    ? apiUrl(`/api/videos/${video.id}/thumbnail?v=${encodeURIComponent(video.thumbnailUpdatedAt || '')}`)
                     : null;
 
                 return (

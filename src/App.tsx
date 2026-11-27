@@ -1,12 +1,15 @@
-import { useState } from 'react';
+import { Suspense, lazy, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Film,
   HardDrive,
   History,
   LayoutDashboard,
   Menu,
   Radio,
+  RefreshCw,
+  Server,
   Settings,
   Tv,
   Wifi,
@@ -14,12 +17,21 @@ import {
   X,
 } from 'lucide-react';
 import { DashboardView } from './components/DashboardView';
-import { HistoryView } from './components/HistoryView';
-import { MyStreamsView } from './components/MyStreamsView';
-import { SettingsView } from './components/SettingsView';
-import { VideoLibraryView } from './components/VideoLibraryView';
 import { useStreamSocket } from './hooks/useStreamSocket';
 import { formatBytes } from './utils/format';
+
+const HistoryView = lazy(() =>
+  import('./components/HistoryView').then((m) => ({ default: m.HistoryView })),
+);
+const MyStreamsView = lazy(() =>
+  import('./components/MyStreamsView').then((m) => ({ default: m.MyStreamsView })),
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView })),
+);
+const VideoLibraryView = lazy(() =>
+  import('./components/VideoLibraryView').then((m) => ({ default: m.VideoLibraryView })),
+);
 
 type NavTab = 'dashboard' | 'streams' | 'library' | 'history' | 'settings';
 
@@ -35,6 +47,10 @@ export default function App() {
   const {
     wsState,
     isLoaded,
+    connectionError,
+    isStaticHostDetected,
+    backendUrl,
+    retryConnection,
     streams,
     videos,
     history,
@@ -55,12 +71,15 @@ export default function App() {
     deleteStreamThumbnail,
     uploadVideoThumbnail,
     captureVideoThumbnail,
+    fetchYoutubeBroadcasts,
+    pushThumbnailToYoutube,
   } = useStreamSocket();
 
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [selectedStreamId, setSelectedStreamId] = useState<string>('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toast, setToast] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const [customBackendInput, setCustomBackendInput] = useState<string>(backendUrl);
 
   const effectiveStreamId =
     streams.some((s) => s.id === selectedStreamId) ? selectedStreamId : (streams[0]?.id ?? '');
@@ -233,13 +252,98 @@ export default function App() {
         {/* Main Viewport */}
         <main className="flex-1 px-4 py-6 sm:px-6 lg:px-8 max-w-[1440px] w-full mx-auto">
           {!isLoaded ? (
-            <div className="space-y-4">
-              <div className="h-28 animate-pulse rounded-xl border border-white/[0.06] bg-white/[0.02]" />
-              <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-                <div className="h-96 animate-pulse rounded-xl border border-white/[0.06] bg-white/[0.02] xl:col-span-7" />
-                <div className="h-96 animate-pulse rounded-xl border border-white/[0.06] bg-white/[0.02] xl:col-span-5" />
+            connectionError ? (
+              <div className="mx-auto max-w-2xl rounded-2xl border border-amber-500/25 bg-[#12151C] p-6 sm:p-8 shadow-xl space-y-5">
+                <div className="flex items-start gap-3.5">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
+                    <AlertTriangle className="h-5 w-5" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <h1 className="font-display text-lg font-semibold text-zinc-100">
+                      {isStaticHostDetected
+                        ? 'Streaming Backend Not Running on This Host'
+                        : 'Unable to Reach Streaming Backend'}
+                    </h1>
+                    <p className="text-sm text-zinc-300 leading-relaxed">{connectionError}</p>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-white/[0.08] bg-black/30 p-4 space-y-2.5 text-xs text-zinc-300 leading-relaxed">
+                  <p className="font-semibold text-zinc-100 flex items-center gap-2">
+                    <Server className="h-4 w-4 text-rose-400" />
+                    Why this happens &amp; how to fix it
+                  </p>
+                  <ul className="list-disc pl-5 space-y-1.5 text-zinc-400">
+                    <li>
+                      <strong className="text-zinc-200">Netlify / GitHub Pages / static hosts</strong>{' '}
+                      only serve frontend HTML/JS files and cannot run the{' '}
+                      <code className="text-zinc-200">server.ts</code> Node.js engine, WebSockets,
+                      or 24/7 <strong className="text-zinc-200">FFmpeg</strong> processes.
+                    </li>
+                    <li>
+                      Deploy this full GitHub repository using the included{' '}
+                      <code className="text-zinc-200">Dockerfile</code> on a persistent host with
+                      FFmpeg such as <strong className="text-zinc-200">Railway</strong>,{' '}
+                      <strong className="text-zinc-200">Render</strong>,{' '}
+                      <strong className="text-zinc-200">Fly.io</strong>, or a Linux VPS, or use{' '}
+                      <strong className="text-zinc-200">AI Studio Deploy</strong>.
+                    </li>
+                  </ul>
+                </div>
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    retryConnection(customBackendInput);
+                  }}
+                  className="space-y-3 border-t border-white/[0.08] pt-4"
+                >
+                  <label
+                    htmlFor="backend-url-input"
+                    className="block text-xs font-medium text-zinc-300"
+                  >
+                    Connect to a running Backend Server URL (optional)
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      id="backend-url-input"
+                      type="url"
+                      value={customBackendInput}
+                      onChange={(e) => setCustomBackendInput(e.target.value)}
+                      placeholder="https://your-streaming-backend.up.railway.app"
+                      className="flex-1 rounded-lg border border-white/[0.12] bg-[#090A0D] px-3.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-rose-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="inline-flex items-center justify-center gap-2 rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 whitespace-nowrap cursor-pointer"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Connect &amp; Retry
+                    </button>
+                    {backendUrl && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomBackendInput('');
+                          retryConnection(null);
+                        }}
+                        className="rounded-lg border border-white/[0.12] px-3.5 py-2 text-xs font-medium text-zinc-300 hover:bg-white/[0.06] whitespace-nowrap cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </form>
               </div>
-            </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="h-28 animate-pulse rounded-xl border border-white/[0.06] bg-white/[0.02]" />
+                <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+                  <div className="h-96 animate-pulse rounded-xl border border-white/[0.06] bg-white/[0.02] xl:col-span-7" />
+                  <div className="h-96 animate-pulse rounded-xl border border-white/[0.06] bg-white/[0.02] xl:col-span-5" />
+                </div>
+              </div>
+            )
           ) : (
             <>
               {activeTab === 'dashboard' && (
@@ -258,57 +362,65 @@ export default function App() {
                   onUploadVideo={uploadVideoWithProgress}
                   onUploadStreamThumbnail={uploadStreamThumbnail}
                   onDeleteStreamThumbnail={deleteStreamThumbnail}
+                  onFetchYoutubeBroadcasts={fetchYoutubeBroadcasts}
+                  onPushYoutubeThumbnail={pushThumbnailToYoutube}
                   onNotify={notify}
                 />
               )}
 
-              {activeTab === 'streams' && (
-                <MyStreamsView
-                  streams={streams}
-                  videos={videos}
-                  defaultRtmpUrl={settings?.defaultRtmpUrl ?? 'rtmps://a.rtmps.youtube.com/live2'}
-                  onCreateStream={createStream}
-                  onDeleteStream={deleteStream}
-                  onStartStream={startStream}
-                  onStopStream={stopStream}
-                  onRestartStream={restartStream}
-                  onOpenInDashboard={(id) => {
-                    setSelectedStreamId(id);
-                    setActiveTab('dashboard');
-                  }}
-                  onNotify={notify}
-                />
-              )}
+              <Suspense
+                fallback={
+                  <div className="h-64 animate-pulse rounded-xl border border-white/[0.06] bg-white/[0.02]" />
+                }
+              >
+                {activeTab === 'streams' && (
+                  <MyStreamsView
+                    streams={streams}
+                    videos={videos}
+                    defaultRtmpUrl={settings?.defaultRtmpUrl ?? 'rtmps://a.rtmps.youtube.com/live2'}
+                    onCreateStream={createStream}
+                    onDeleteStream={deleteStream}
+                    onStartStream={startStream}
+                    onStopStream={stopStream}
+                    onRestartStream={restartStream}
+                    onOpenInDashboard={(id) => {
+                      setSelectedStreamId(id);
+                      setActiveTab('dashboard');
+                    }}
+                    onNotify={notify}
+                  />
+                )}
 
-              {activeTab === 'library' && (
-                <VideoLibraryView
-                  videos={videos}
-                  streams={streams}
-                  selectedStreamId={effectiveStreamId}
-                  storageUsedBytes={storageUsedBytes}
-                  storageLimitBytes={storageLimitBytes}
-                  maxUploadBytes={maxUploadBytes}
-                  onUploadVideo={uploadVideoWithProgress}
-                  onDeleteVideo={deleteVideo}
-                  onSelectForStream={async (streamId, vidId) => {
-                    await updateStreamConfig(streamId, { videoId: vidId });
-                  }}
-                  onUploadVideoThumbnail={uploadVideoThumbnail}
-                  onCaptureVideoThumbnail={captureVideoThumbnail}
-                  onNotify={notify}
-                />
-              )}
+                {activeTab === 'library' && (
+                  <VideoLibraryView
+                    videos={videos}
+                    streams={streams}
+                    selectedStreamId={effectiveStreamId}
+                    storageUsedBytes={storageUsedBytes}
+                    storageLimitBytes={storageLimitBytes}
+                    maxUploadBytes={maxUploadBytes}
+                    onUploadVideo={uploadVideoWithProgress}
+                    onDeleteVideo={deleteVideo}
+                    onSelectForStream={async (streamId, vidId) => {
+                      await updateStreamConfig(streamId, { videoId: vidId });
+                    }}
+                    onUploadVideoThumbnail={uploadVideoThumbnail}
+                    onCaptureVideoThumbnail={captureVideoThumbnail}
+                    onNotify={notify}
+                  />
+                )}
 
-              {activeTab === 'history' && <HistoryView history={history} />}
+                {activeTab === 'history' && <HistoryView history={history} />}
 
-              {activeTab === 'settings' && (
-                <SettingsView
-                  settings={settings}
-                  system={system}
-                  onUpdateSettings={updateSettings}
-                  onNotify={notify}
-                />
-              )}
+                {activeTab === 'settings' && (
+                  <SettingsView
+                    settings={settings}
+                    system={system}
+                    onUpdateSettings={updateSettings}
+                    onNotify={notify}
+                  />
+                )}
+              </Suspense>
             </>
           )}
         </main>

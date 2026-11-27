@@ -19,7 +19,7 @@ export const PORT = parsePositiveInt(process.env.PORT, 3000);
 export const MAX_UPLOAD_MB = parsePositiveInt(process.env.MAX_UPLOAD_MB, 4096);
 export const MAX_STORAGE_MB = parsePositiveInt(process.env.MAX_STORAGE_MB, 25600);
 export const MAX_THUMBNAIL_BYTES = 10 * 1024 * 1024;
-export const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks (safe under Cloud Run 32 MB limit)
+export const UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MB chunks (responsive progress & mobile/proxy safe)
 
 export const ALLOWED_VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.mkv']);
 export const ALLOWED_VIDEO_MIMES = new Set([

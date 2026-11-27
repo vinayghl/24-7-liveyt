@@ -22,6 +22,8 @@ interface ActiveWorker {
   tcpConnected: boolean;
   reconnectAttempt: number;
   reconnectTimer: NodeJS.Timeout | null;
+  watchdogTimer: NodeJS.Timeout | null;
+  lastActivityAtMs: number;
   lastErrorLine: string | null;
   secretKey: string;
   destinationFingerprint: string;
@@ -30,7 +32,8 @@ interface ActiveWorker {
 }
 
 const MAX_LOGS_PER_STREAM = 180;
-const MAX_PRE_LIVE_RETRIES = 2;
+const MAX_PRE_LIVE_RETRIES = 5;
+const STREAM_STALL_TIMEOUT_MS = 45_000;
 
 function parseDurationToSeconds(timeStr: string): number {
   const parts = timeStr.split(':');
@@ -142,8 +145,8 @@ function buildFfmpegArgs(
   video: VideoAsset,
   videoPath: string,
   rtmpDestination: string,
-): string[] {
-  const args: string[] = ['-hide_banner', '-loglevel', 'verbose', '-re'];
+): { args: string[]; autoTranscodedCopy: boolean } {
+  const args: string[] = ['-hide_banner', '-loglevel', 'verbose', '-fflags', '+genpts', '-re'];
 
   if (stream.loop) {
     args.push('-stream_loop', '-1');
@@ -152,27 +155,41 @@ function buildFfmpegArgs(
   args.push('-i', videoPath);
 
   if (!video.hasAudio) {
-    args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+    args.push('-re', '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
     args.push('-map', '0:v:0', '-map', '1:a:0');
+    if (!stream.loop) {
+      args.push('-shortest');
+    }
   }
 
   const gop = stream.fps * 2;
+  const srcCodec = (video.videoCodec || '').toLowerCase();
+  const canCopyVideo =
+    stream.quality === 'copy' && (srcCodec === 'h264' || srcCodec === 'avc1');
+  const autoTranscodedCopy = stream.quality === 'copy' && !canCopyVideo;
 
-  if (stream.quality === 'copy') {
+  if (video.hasAudio) {
+    args.push('-af', 'aresample=async=1:first_pts=0');
+  }
+
+  if (canCopyVideo) {
     args.push('-c:v', 'copy');
     args.push('-c:a', 'aac', '-b:a', '128k', '-ar', '44100');
   } else {
+    const effectiveQuality = autoTranscodedCopy ? '720p' : stream.quality;
     const scaleFilter =
-      stream.quality === '1080p'
+      effectiveQuality === '1080p'
         ? 'scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,format=yuv420p'
-        : stream.quality === '720p'
+        : effectiveQuality === '720p'
           ? 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p'
           : 'scale=854:480:force_original_aspect_ratio=decrease,pad=854:480:(ow-iw)/2:(oh-ih)/2,format=yuv420p';
 
     const videoBitrate =
-      stream.quality === '1080p' ? '4500k' : stream.quality === '720p' ? '3000k' : '1500k';
+      effectiveQuality === '1080p' ? '4500k' : effectiveQuality === '720p' ? '3000k' : '1500k';
     const bufSize =
-      stream.quality === '1080p' ? '9000k' : stream.quality === '720p' ? '6000k' : '3000k';
+      effectiveQuality === '1080p' ? '9000k' : effectiveQuality === '720p' ? '6000k' : '3000k';
+    const preset =
+      effectiveQuality === '1080p' || stream.fps === 60 ? 'superfast' : 'veryfast';
 
     args.push(
       '-vf',
@@ -180,7 +197,9 @@ function buildFfmpegArgs(
       '-c:v',
       'libx264',
       '-preset',
-      'veryfast',
+      preset,
+      '-threads',
+      '0',
       '-r',
       String(stream.fps),
       '-g',
@@ -204,14 +223,81 @@ function buildFfmpegArgs(
     );
   }
 
-  args.push('-flvflags', 'no_duration_filesize', '-f', 'flv', rtmpDestination);
-  return args;
+  args.push(
+    '-avoid_negative_ts',
+    'make_zero',
+    '-max_muxing_queue_size',
+    '1024',
+    '-flvflags',
+    'no_duration_filesize',
+    '-f',
+    'flv',
+    rtmpDestination,
+  );
+  return { args, autoTranscodedCopy };
 }
 
 class StreamManager extends EventEmitter {
   private workers = new Map<string, ActiveWorker>();
+  private startingIds = new Set<string>();
   private logsByStream = new Map<string, StreamLogEntry[]>();
+  private supervisorTimer: NodeJS.Timeout | null = null;
   private isShuttingDown = false;
+
+  public hasRunningStreams(): boolean {
+    if (this.workers.size > 0) return true;
+    return store.getStoredStreams().some((s) => s.desiredState === 'running');
+  }
+
+  public startSupervisor(): void {
+    if (this.supervisorTimer) return;
+    this.supervisorTimer = setInterval(() => {
+      if (this.isShuttingDown) return;
+      const streams = store.getStoredStreams();
+      for (const stream of streams) {
+        if (
+          stream.desiredState === 'running' &&
+          !this.workers.has(stream.id) &&
+          !this.startingIds.has(stream.id)
+        ) {
+          this.appendLog(
+            stream.id,
+            'warn',
+            'Broadcast supervisor detected stopped worker while 24/7 mode is active. Relaunching FFmpeg...',
+          );
+          void this.relaunchFromSupervisor(stream.id);
+        }
+      }
+    }, 30_000);
+    this.supervisorTimer.unref();
+  }
+
+  private async relaunchFromSupervisor(streamId: string): Promise<void> {
+    if (this.startingIds.has(streamId) || this.workers.has(streamId) || this.isShuttingDown) {
+      return;
+    }
+    this.startingIds.add(streamId);
+    try {
+      await this.startStream(streamId);
+    } catch (err) {
+      const statusCode =
+        err && typeof err === 'object' && 'statusCode' in err && typeof err.statusCode === 'number'
+          ? err.statusCode
+          : 500;
+      const message = err instanceof Error ? err.message : 'Failed to relaunch stream.';
+      const isPermanentConfigError = statusCode === 400 || statusCode === 404 || statusCode === 409;
+      store.updateStream(streamId, {
+        status: isPermanentConfigError ? 'ERROR' : 'RECONNECTING',
+        desiredState: isPermanentConfigError ? 'stopped' : 'running',
+        pid: null,
+        lastError: message,
+      });
+      this.appendLog(streamId, isPermanentConfigError ? 'error' : 'warn', message);
+      this.emitStreamUpdate(streamId);
+    } finally {
+      this.startingIds.delete(streamId);
+    }
+  }
 
   public async bootstrapRecovery(): Promise<void> {
     const history = store.getHistory();
@@ -243,19 +329,7 @@ class StreamManager extends EventEmitter {
           'info',
           'Server recovery detected active 24/7 broadcast configuration. Resuming worker...',
         );
-        try {
-          await this.startStream(stream.id);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : 'Failed to recover stream on startup.';
-          store.updateStream(stream.id, {
-            status: 'ERROR',
-            desiredState: 'stopped',
-            pid: null,
-            lastError: message,
-          });
-          this.appendLog(stream.id, 'error', message);
-          this.emitStreamUpdate(stream.id);
-        }
+        await this.relaunchFromSupervisor(stream.id);
       } else if (stream.status !== 'OFFLINE' && stream.status !== 'ERROR') {
         store.updateStream(stream.id, { status: 'OFFLINE', pid: null });
       }
@@ -475,6 +549,8 @@ class StreamManager extends EventEmitter {
       tcpConnected: false,
       reconnectAttempt: 0,
       reconnectTimer: null,
+      watchdogTimer: null,
+      lastActivityAtMs: Date.now(),
       lastErrorLine: null,
       secretKey,
       destinationFingerprint: computeDestinationFingerprint(effectiveRtmpUrl, secretKey),
@@ -492,6 +568,13 @@ class StreamManager extends EventEmitter {
     return store.toPublicStream(updated);
   }
 
+  private clearWatchdog(worker: ActiveWorker): void {
+    if (worker.watchdogTimer) {
+      clearInterval(worker.watchdogTimer);
+      worker.watchdogTimer = null;
+    }
+  }
+
   private spawnFfmpegWorker(
     worker: ActiveWorker,
     rtmpBaseUrl: string,
@@ -501,8 +584,18 @@ class StreamManager extends EventEmitter {
     const stream = store.getStreamById(worker.streamId);
     if (!stream || worker.stopping || this.isShuttingDown) return;
 
+    this.clearWatchdog(worker);
+
     const rtmpDestination = `${rtmpBaseUrl}/${worker.secretKey}`;
-    const args = buildFfmpegArgs(stream, video, videoPath, rtmpDestination);
+    const { args, autoTranscodedCopy } = buildFfmpegArgs(stream, video, videoPath, rtmpDestination);
+
+    if (autoTranscodedCopy) {
+      this.appendLog(
+        worker.streamId,
+        'warn',
+        `Source codec (${video.videoCodec}) is not H.264; automatically encoding to 720p H.264 for YouTube RTMPS compatibility.`,
+      );
+    }
 
     this.appendLog(
       worker.streamId,
@@ -521,6 +614,24 @@ class StreamManager extends EventEmitter {
     worker.lastErrorLine = null;
     worker.tcpConnected = false;
     worker.stderrBuffer = '';
+    worker.lastActivityAtMs = Date.now();
+
+    worker.watchdogTimer = setInterval(() => {
+      if (worker.stopping || this.isShuttingDown || worker.process !== proc) return;
+      const idleMs = Date.now() - worker.lastActivityAtMs;
+      if (idleMs > STREAM_STALL_TIMEOUT_MS) {
+        const stallMsg = `Ingest connection stalled for ${Math.round(idleMs / 1000)}s without frame progress.`;
+        worker.lastErrorLine = stallMsg;
+        this.appendLog(worker.streamId, 'warn', `${stallMsg} Resetting FFmpeg worker...`);
+        this.clearWatchdog(worker);
+        if (!proc.killed) {
+          proc.kill('SIGTERM');
+          setTimeout(() => {
+            if (!proc.killed) proc.kill('SIGKILL');
+          }, 2500);
+        }
+      }
+    }, 10_000);
 
     store.updateStream(worker.streamId, {
       pid: proc.pid ?? null,
@@ -538,6 +649,7 @@ class StreamManager extends EventEmitter {
     });
 
     proc.on('close', (code, signal) => {
+      this.clearWatchdog(worker);
       this.handleProcessExit(worker, code, signal, rtmpBaseUrl, video, videoPath);
     });
   }
@@ -553,6 +665,7 @@ class StreamManager extends EventEmitter {
 
       const telemetry = parseFfmpegProgress(sanitized);
       if (telemetry) {
+        worker.lastActivityAtMs = Date.now();
         store.setTelemetry(worker.streamId, telemetry);
         this.emit('stream:telemetry', { streamId: worker.streamId, telemetry });
 
@@ -589,6 +702,7 @@ class StreamManager extends EventEmitter {
       const lower = sanitized.toLowerCase();
       if (lower.includes('successfully connected to')) {
         worker.tcpConnected = true;
+        worker.lastActivityAtMs = Date.now();
         this.appendLog(worker.streamId, 'info', sanitized);
       } else if (
         lower.includes('error') ||
@@ -597,6 +711,13 @@ class StreamManager extends EventEmitter {
         lower.includes('invalid') ||
         lower.includes('broken pipe') ||
         lower.includes('timed out') ||
+        lower.includes('connection reset') ||
+        lower.includes('end of file') ||
+        lower.includes('tls') ||
+        lower.includes('gnutls') ||
+        lower.includes('handshake') ||
+        lower.includes('unable to') ||
+        lower.includes('could not') ||
         lower.includes('no such file') ||
         lower.includes('netstream')
       ) {
@@ -615,6 +736,7 @@ class StreamManager extends EventEmitter {
         lower.startsWith('stream #0:') ||
         lower.includes('starting connection attempt')
       ) {
+        worker.lastActivityAtMs = Date.now();
         this.appendLog(worker.streamId, 'info', sanitized);
       }
     }
@@ -702,9 +824,12 @@ class StreamManager extends EventEmitter {
 
     if (canRetry) {
       worker.reconnectAttempt += 1;
+      const effectiveBaseSec = worker.hasBeenLive
+        ? Math.max(6, settings.reconnectBaseDelaySec)
+        : settings.reconnectBaseDelaySec;
       const delaySec = Math.min(
         30,
-        settings.reconnectBaseDelaySec * Math.pow(2, Math.min(worker.reconnectAttempt - 1, 3)),
+        effectiveBaseSec * Math.pow(2, Math.min(worker.reconnectAttempt - 1, 3)),
       );
       const nextReconnectCount = stream.reconnectCount + 1;
 
@@ -773,6 +898,7 @@ class StreamManager extends EventEmitter {
     }
 
     worker.stopping = true;
+    this.clearWatchdog(worker);
     if (worker.reconnectTimer) {
       clearTimeout(worker.reconnectTimer);
       worker.reconnectTimer = null;
@@ -832,7 +958,12 @@ class StreamManager extends EventEmitter {
 
   public shutdownForServerRestart(): void {
     this.isShuttingDown = true;
+    if (this.supervisorTimer) {
+      clearInterval(this.supervisorTimer);
+      this.supervisorTimer = null;
+    }
     for (const worker of this.workers.values()) {
+      this.clearWatchdog(worker);
       if (worker.reconnectTimer) {
         clearTimeout(worker.reconnectTimer);
         worker.reconnectTimer = null;

@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import {
   AlertTriangle,
+  CheckCircle2,
   Download,
   Eye,
   EyeOff,
   Film,
   ImagePlus,
   Lock,
+  LogOut,
   Play,
+  RefreshCw,
   Repeat,
   RotateCcw,
   RotateCw,
@@ -15,8 +19,10 @@ import {
   Square,
   Terminal,
   Trash2,
+  UploadCloud,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import type { StreamConfigPatch, UploadProgressDetail } from '../hooks/useStreamSocket';
 import type {
@@ -24,8 +30,17 @@ import type {
   StreamLogEntry,
   VideoAsset,
   VideoQualityPreset,
+  YouTubeBroadcastItem,
 } from '../types/streaming';
-import { computeElapsedSec, formatBytes, formatDuration, formatTimeOnly } from '../utils/format';
+import {
+  computeElapsedSec,
+  formatBytes,
+  formatDuration,
+  formatTimeOnly,
+  formatTimestamp,
+} from '../utils/format';
+import { apiUrl } from '../utils/backendUrl';
+import { getVideoPreviewUrl, isWebNativeVideo } from '../utils/preview';
 import { StatusIndicator } from './StatusIndicator';
 import { ThumbnailFrame } from './ThumbnailFrame';
 import { VideoUploader } from './VideoUploader';
@@ -49,6 +64,13 @@ interface DashboardViewProps {
   ) => Promise<VideoAsset>;
   onUploadStreamThumbnail: (streamId: string, file: File) => Promise<StreamConfigPublic>;
   onDeleteStreamThumbnail: (streamId: string) => Promise<StreamConfigPublic>;
+  onFetchYoutubeBroadcasts: (accessToken: string) => Promise<YouTubeBroadcastItem[]>;
+  onPushYoutubeThumbnail: (
+    streamId: string,
+    accessToken: string,
+    broadcastId: string,
+    broadcastTitle?: string | null,
+  ) => Promise<StreamConfigPublic>;
   onNotify: (kind: 'success' | 'error', text: string) => void;
 }
 
@@ -67,6 +89,8 @@ export function DashboardView({
   onUploadVideo,
   onUploadStreamThumbnail,
   onDeleteStreamThumbnail,
+  onFetchYoutubeBroadcasts,
+  onPushYoutubeThumbnail,
   onNotify,
 }: DashboardViewProps) {
   const activeStream = streams.find((s) => s.id === selectedStreamId) ?? streams[0] ?? null;
@@ -86,11 +110,30 @@ export function DashboardView({
   const [formError, setFormError] = useState<string | null>(null);
   const [logFilter, setLogFilter] = useState<'all' | 'error'>('all');
   const [mutedPreview, setMutedPreview] = useState(true);
+  const [useTranscodePreview, setUseTranscodePreview] = useState(false);
   const [previewError, setPreviewError] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  const [ytUser, setYtUser] = useState<User | null>(null);
+  const [ytToken, setYtToken] = useState<string | null>(null);
+  const [ytSignInBusy, setYtSignInBusy] = useState(false);
+  const [ytBroadcasts, setYtBroadcasts] = useState<YouTubeBroadcastItem[]>([]);
+  const [ytLoadingBroadcasts, setYtLoadingBroadcasts] = useState(false);
+  const [ytBroadcastInput, setYtBroadcastInput] = useState('');
+  const [ytError, setYtError] = useState<string | null>(null);
+  const [ytSyncBusy, setYtSyncBusy] = useState(false);
+  const [ytConfirmOpen, setYtConfirmOpen] = useState(false);
+
   const logsEndRef = useRef<HTMLDivElement | null>(null);
   const thumbInputRef = useRef<HTMLInputElement | null>(null);
+  const authUnsubRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      authUnsubRef.current?.();
+      authUnsubRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!activeStream) return;
@@ -101,8 +144,10 @@ export function DashboardView({
     setQuality(activeStream.quality);
     setFps(activeStream.fps);
     setAutoReconnect(activeStream.autoReconnect);
+    setYtBroadcastInput(activeStream.youtubeBroadcastId ?? '');
     setStreamKey('');
     setFormError(null);
+    setYtError(null);
   }, [activeStream?.id]);
 
   useEffect(() => {
@@ -134,6 +179,7 @@ export function DashboardView({
     activeStream?.status === 'RECONNECTING';
 
   useEffect(() => {
+    setUseTranscodePreview(false);
     setPreviewError(false);
   }, [selectedVideo?.id]);
 
@@ -147,9 +193,9 @@ export function DashboardView({
 
   const hasCustomThumb = Boolean(activeStream.thumbnailFilename);
   const effectiveThumbSrc = activeStream.thumbnailFilename
-    ? `/api/streams/${activeStream.id}/thumbnail?v=${encodeURIComponent(activeStream.thumbnailUpdatedAt || '')}`
+    ? apiUrl(`/api/streams/${activeStream.id}/thumbnail?v=${encodeURIComponent(activeStream.thumbnailUpdatedAt || '')}`)
     : selectedVideo?.thumbnailFilename
-      ? `/api/videos/${selectedVideo.id}/thumbnail?v=${encodeURIComponent(selectedVideo.thumbnailUpdatedAt || '')}`
+      ? apiUrl(`/api/videos/${selectedVideo.id}/thumbnail?v=${encodeURIComponent(selectedVideo.thumbnailUpdatedAt || '')}`)
       : null;
 
   const uptimeSec =
@@ -265,6 +311,99 @@ export function DashboardView({
       onNotify('error', err instanceof Error ? err.message : 'Failed to reset thumbnail.');
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const loadYoutubeBroadcasts = async (tokenToUse: string) => {
+    setYtLoadingBroadcasts(true);
+    setYtError(null);
+    try {
+      const list = await onFetchYoutubeBroadcasts(tokenToUse);
+      setYtBroadcasts(list);
+      if (!ytBroadcastInput.trim() && list.length > 0) {
+        setYtBroadcastInput(list[0].id);
+      }
+    } catch (err) {
+      setYtError(err instanceof Error ? err.message : 'Failed to fetch YouTube Live broadcasts.');
+    } finally {
+      setYtLoadingBroadcasts(false);
+    }
+  };
+
+  const handleYoutubeSignIn = async () => {
+    setYtSignInBusy(true);
+    setYtError(null);
+    try {
+      const ytAuth = await import('../lib/youtubeAuth');
+      if (!authUnsubRef.current) {
+        authUnsubRef.current = ytAuth.initYoutubeAuth(
+          (user, token) => {
+            setYtUser(user);
+            setYtToken(token);
+          },
+          () => {
+            setYtUser(null);
+            setYtToken(null);
+            setYtBroadcasts([]);
+          },
+        );
+      }
+      const { user, accessToken } = await ytAuth.signInWithYoutube();
+      setYtUser(user);
+      setYtToken(accessToken);
+      onNotify('success', `Connected Google account (${user.email || user.displayName || 'YouTube'}).`);
+      await loadYoutubeBroadcasts(accessToken);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.';
+      setYtError(msg);
+      onNotify('error', msg);
+    } finally {
+      setYtSignInBusy(false);
+    }
+  };
+
+  const handleYoutubeSignOut = async () => {
+    const ytAuth = await import('../lib/youtubeAuth');
+    await ytAuth.signOutYoutube();
+    setYtUser(null);
+    setYtToken(null);
+    setYtBroadcasts([]);
+    setYtError(null);
+  };
+
+  const matchedYoutubeBroadcast =
+    ytBroadcasts.find((b) => b.id === ytBroadcastInput.trim()) ?? null;
+
+  const handleConfirmPushToYoutube = async () => {
+    if (!ytToken) {
+      setYtConfirmOpen(false);
+      setYtError('Your Google session expired. Please sign in with Google again.');
+      return;
+    }
+    const targetId = ytBroadcastInput.trim();
+    if (!targetId) {
+      setYtConfirmOpen(false);
+      setYtError('Select a YouTube broadcast or paste a YouTube Live URL / Video ID first.');
+      return;
+    }
+    setYtSyncBusy(true);
+    setYtError(null);
+    try {
+      await onPushYoutubeThumbnail(
+        activeStream.id,
+        ytToken,
+        targetId,
+        matchedYoutubeBroadcast?.title ?? activeStream.youtubeBroadcastTitle ?? null,
+      );
+      setYtConfirmOpen(false);
+      onNotify('success', 'Thumbnail pushed to your YouTube Live broadcast.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update YouTube thumbnail.';
+      setYtError(msg);
+      onNotify('error', msg);
+      setYtConfirmOpen(false);
+    } finally {
+      setYtSyncBusy(false);
     }
   };
 
@@ -445,38 +584,80 @@ export function DashboardView({
             <div className="relative aspect-video w-full bg-black">
               {selectedVideo && !previewError ? (
                 <>
-                  <video
-                    key={selectedVideo.id}
-                    src={`/api/videos/${selectedVideo.id}/content`}
-                    poster={effectiveThumbSrc ?? undefined}
-                    controls
-                    autoPlay={activeStream.status === 'LIVE'}
-                    loop={loop}
-                    muted={mutedPreview}
-                    playsInline
-                    onError={() => setPreviewError(true)}
-                    className="h-full w-full object-contain"
-                  />
-                  <div className="pointer-events-none absolute top-3 left-3 flex items-center gap-2 rounded-md bg-black/75 px-2.5 py-1 backdrop-blur-sm border border-white/10">
-                    <StatusIndicator status={activeStream.status} size="sm" />
-                    <span className="text-xs text-zinc-200 font-medium truncate max-w-[200px]">
-                      {selectedVideo.originalName}
-                    </span>
-                  </div>
+                  {(() => {
+                    const usingTranscode =
+                      useTranscodePreview || !isWebNativeVideo(selectedVideo);
+                    const previewSrc = getVideoPreviewUrl(selectedVideo, useTranscodePreview);
+                    return (
+                      <>
+                        <video
+                          key={`${selectedVideo.id}-${usingTranscode ? 'transcode' : 'native'}`}
+                          src={previewSrc}
+                          poster={effectiveThumbSrc ?? undefined}
+                          controls
+                          autoPlay={activeStream.status === 'LIVE'}
+                          loop={loop}
+                          muted={mutedPreview}
+                          playsInline
+                          onError={() => {
+                            if (!usingTranscode) {
+                              setUseTranscodePreview(true);
+                            } else {
+                              setPreviewError(true);
+                            }
+                          }}
+                          className="h-full w-full object-contain"
+                        />
+                        <div className="pointer-events-none absolute top-3 left-3 flex items-center gap-2 rounded-md bg-black/75 px-2.5 py-1 backdrop-blur-sm border border-white/10">
+                          <StatusIndicator status={activeStream.status} size="sm" />
+                          <span className="text-xs text-zinc-200 font-medium truncate max-w-[200px]">
+                            {selectedVideo.originalName}
+                          </span>
+                          {usingTranscode && (
+                            <span className="text-[10px] font-mono text-zinc-400 border-l border-white/15 pl-2">
+                              Web Transcode
+                            </span>
+                          )}
+                        </div>
+                      </>
+                    );
+                  })()}
                 </>
               ) : (
-                <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center">
-                  <Film className="h-9 w-9 text-zinc-600" />
-                  <p className="text-sm font-medium text-zinc-300">
-                    {previewError
-                      ? 'Browser preview unavailable for this container format'
-                      : 'No video selected for preview'}
-                  </p>
-                  <p className="max-w-sm text-xs text-zinc-500">
-                    {previewError
-                      ? 'MKV or non-web codecs still transcode and broadcast normally via FFmpeg to YouTube RTMPS.'
-                      : 'Upload an MP4, MOV, or MKV file or select one from your library in the configuration panel.'}
-                  </p>
+                <div className="relative flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center">
+                  {effectiveThumbSrc && previewError && (
+                    <img
+                      src={effectiveThumbSrc}
+                      alt={`${activeStream.title} poster`}
+                      className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-20"
+                    />
+                  )}
+                  <div className="relative z-10 flex flex-col items-center gap-2">
+                    <Film className="h-9 w-9 text-zinc-500" />
+                    <p className="text-sm font-medium text-zinc-200">
+                      {previewError
+                        ? 'Unable to load video preview stream'
+                        : 'No video selected for preview'}
+                    </p>
+                    <p className="max-w-sm text-xs text-zinc-400">
+                      {previewError
+                        ? 'The source file may still be transcoding or missing on server disk. Your FFmpeg broadcast engine can still stream when the file is present.'
+                        : 'Upload an MP4, MOV, or MKV file or select one from your library in the configuration panel.'}
+                    </p>
+                    {previewError && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewError(false);
+                          setUseTranscodePreview(true);
+                        }}
+                        className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-white/15 cursor-pointer"
+                      >
+                        <RotateCw className="h-3.5 w-3.5" />
+                        Retry FFmpeg Preview
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -805,7 +986,7 @@ export function DashboardView({
 
                     {effectiveThumbSrc && (
                       <a
-                        href={`/api/streams/${activeStream.id}/thumbnail?download=1`}
+                        href={apiUrl(`/api/streams/${activeStream.id}/thumbnail?download=1`)}
                         className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-white/[0.03] px-3 py-1.5 text-xs text-zinc-300 hover:bg-white/[0.08] whitespace-nowrap shrink-0"
                       >
                         <Download className="h-3.5 w-3.5" />
@@ -827,8 +1008,149 @@ export function DashboardView({
                   </div>
                 </div>
                 <p className="text-[11px] text-zinc-500">
-                  Accepts JPG, PNG, or WebP up to 10 MB. Download anytime to upload into YouTube Studio Live Control Room.
+                  Accepts JPG, PNG, or WebP up to 10 MB. Auto-converted to 1280×720 JPEG when synced to YouTube.
                 </p>
+
+                {/* YouTube Live Broadcast Direct Sync */}
+                <div className="rounded-lg border border-white/[0.08] bg-[#0B0C10] p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-zinc-200">
+                      Sync Cover Directly to YouTube Live
+                    </span>
+                    {activeStream.youtubeThumbSyncedAt && (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">
+                        <CheckCircle2 className="h-3 w-3" />
+                        Synced {formatTimestamp(activeStream.youtubeThumbSyncedAt)}
+                      </span>
+                    )}
+                  </div>
+
+                  {!ytToken || !ytUser ? (
+                    <div className="space-y-2.5">
+                      <p className="text-[11px] leading-relaxed text-zinc-400">
+                        YouTube&apos;s RTMP ingest only sends video and audio frames. Sign in with Google to push this thumbnail directly to your YouTube Live broadcast.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={ytSignInBusy}
+                        onClick={() => void handleYoutubeSignIn()}
+                        className="gsi-material-button"
+                      >
+                        <div className="gsi-material-button-content-wrapper">
+                          <div className="gsi-material-button-icon">
+                            <svg
+                              version="1.1"
+                              xmlns="http://www.w3.org/2000/svg"
+                              viewBox="0 0 48 48"
+                              style={{ display: 'block' }}
+                            >
+                              <path
+                                fill="#EA4335"
+                                d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                              />
+                              <path
+                                fill="#4285F4"
+                                d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                              />
+                              <path
+                                fill="#FBBC05"
+                                d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                              />
+                              <path
+                                fill="#34A853"
+                                d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                              />
+                              <path fill="none" d="M0 0h48v48H0z" />
+                            </svg>
+                          </div>
+                          <span className="gsi-material-button-contents">
+                            {ytSignInBusy ? 'Connecting...' : 'Sign in with Google'}
+                          </span>
+                        </div>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="truncate text-zinc-300">
+                          Connected: <span className="font-medium text-zinc-100">{ytUser.email || ytUser.displayName}</span>
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={ytLoadingBroadcasts}
+                            onClick={() => void loadYoutubeBroadcasts(ytToken)}
+                            className="inline-flex items-center gap-1 text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                          >
+                            <RefreshCw className={`h-3 w-3 ${ytLoadingBroadcasts ? 'animate-spin' : ''}`} />
+                            Refresh
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleYoutubeSignOut()}
+                            className="inline-flex items-center gap-1 text-zinc-400 hover:text-red-300 cursor-pointer"
+                          >
+                            <LogOut className="h-3 w-3" />
+                            Sign out
+                          </button>
+                        </div>
+                      </div>
+
+                      {ytBroadcasts.length > 0 && (
+                        <div>
+                          <label htmlFor="yt-broadcast-select" className="block text-[11px] text-zinc-400 mb-1">
+                            Select YouTube Live Broadcast
+                          </label>
+                          <select
+                            id="yt-broadcast-select"
+                            value={matchedYoutubeBroadcast ? matchedYoutubeBroadcast.id : ''}
+                            onChange={(e) => {
+                              if (e.target.value) setYtBroadcastInput(e.target.value);
+                            }}
+                            className="w-full rounded-md border border-white/[0.1] bg-[#111318] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-rose-500/60 focus:outline-none"
+                          >
+                            <option value="">Choose a broadcast from your channel...</option>
+                            {ytBroadcasts.map((b) => (
+                              <option key={b.id} value={b.id}>
+                                [{b.lifeCycleStatus.toUpperCase()}] {b.title}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      <div>
+                        <label htmlFor="yt-broadcast-id" className="block text-[11px] text-zinc-400 mb-1">
+                          Broadcast ID or YouTube Live URL
+                        </label>
+                        <input
+                          id="yt-broadcast-id"
+                          type="text"
+                          value={ytBroadcastInput}
+                          onChange={(e) => setYtBroadcastInput(e.target.value)}
+                          placeholder="Paste https://youtube.com/live/... or 11-char ID"
+                          className="w-full rounded-md border border-white/[0.1] bg-[#111318] px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder-zinc-600 focus:border-rose-500/60 focus:outline-none"
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={!effectiveThumbSrc || !ytBroadcastInput.trim() || ytSyncBusy}
+                        onClick={() => setYtConfirmOpen(true)}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-md bg-rose-600/90 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-45 cursor-pointer"
+                      >
+                        <UploadCloud className="h-3.5 w-3.5" />
+                        {ytSyncBusy ? 'Updating YouTube Thumbnail...' : 'Push Thumbnail to YouTube'}
+                      </button>
+                    </div>
+                  )}
+
+                  {ytError && (
+                    <p className="rounded border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-200">
+                      {ytError}
+                    </p>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -949,6 +1271,69 @@ export function DashboardView({
           </div>
         </section>
       </div>
+
+      {/* Confirmation Modal for Updating YouTube Live Broadcast Thumbnail */}
+      {ytConfirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md overflow-hidden rounded-xl border border-white/[0.1] bg-[#141720] p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
+              <h3 className="font-display text-base font-semibold text-zinc-100">
+                Update YouTube Live Thumbnail?
+              </h3>
+              <button
+                type="button"
+                onClick={() => setYtConfirmOpen(false)}
+                className="rounded-md p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {effectiveThumbSrc && (
+              <ThumbnailFrame
+                src={effectiveThumbSrc}
+                alt="Thumbnail to push to YouTube"
+                className="aspect-video w-full rounded-lg"
+                iconClassName="h-6 w-6 text-zinc-600"
+              />
+            )}
+
+            <div className="space-y-1.5 text-xs text-zinc-300">
+              <p>
+                This will overwrite the cover thumbnail on your YouTube broadcast:
+              </p>
+              <div className="rounded-lg border border-white/[0.08] bg-[#0B0C10] px-3 py-2">
+                <p className="font-medium text-zinc-100 truncate">
+                  {matchedYoutubeBroadcast?.title || activeStream.youtubeBroadcastTitle || 'YouTube Live Broadcast'}
+                </p>
+                <p className="font-mono text-[11px] text-zinc-400 truncate">
+                  ID: {ytBroadcastInput.trim()}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                disabled={ytSyncBusy}
+                onClick={() => setYtConfirmOpen(false)}
+                className="rounded-lg border border-white/[0.1] px-3.5 py-2 text-xs font-medium text-zinc-300 hover:bg-white/[0.06] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={ytSyncBusy}
+                onClick={() => void handleConfirmPushToYoutube()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
+              >
+                <UploadCloud className="h-3.5 w-3.5" />
+                {ytSyncBusy ? 'Updating YouTube...' : 'Confirm & Update Thumbnail'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

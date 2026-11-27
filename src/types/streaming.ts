@@ -60,8 +60,19 @@ export interface StreamConfigPublic {
   telemetry: StreamTelemetry | null;
   thumbnailFilename?: string | null;
   thumbnailUpdatedAt?: string | null;
+  youtubeBroadcastId?: string | null;
+  youtubeBroadcastTitle?: string | null;
+  youtubeThumbSyncedAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface YouTubeBroadcastItem {
+  id: string;
+  title: string;
+  lifeCycleStatus: string;
+  scheduledStartTime?: string | null;
+  thumbnailUrl?: string | null;
 }
 
 export interface StreamSessionRecord {

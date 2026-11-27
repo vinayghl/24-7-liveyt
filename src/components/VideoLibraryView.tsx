@@ -14,7 +14,9 @@ import {
 } from 'lucide-react';
 import type { UploadProgressDetail } from '../hooks/useStreamSocket';
 import type { StreamConfigPublic, VideoAsset } from '../types/streaming';
+import { apiUrl } from '../utils/backendUrl';
 import { formatBytes, formatDuration, formatTimestamp } from '../utils/format';
+import { getVideoPreviewUrl, isWebNativeVideo } from '../utils/preview';
 import { ThumbnailFrame } from './ThumbnailFrame';
 import { VideoUploader } from './VideoUploader';
 
@@ -54,6 +56,8 @@ export function VideoLibraryView({
   const [query, setQuery] = useState('');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [previewVideo, setPreviewVideo] = useState<VideoAsset | null>(null);
+  const [previewUseTranscode, setPreviewUseTranscode] = useState(false);
+  const [previewFailed, setPreviewFailed] = useState(false);
   const [thumbModalVideoId, setThumbModalVideoId] = useState<string | null>(null);
   const [captureSec, setCaptureSec] = useState(1);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -130,7 +134,7 @@ export function VideoLibraryView({
 
   const getVideoThumbSrc = (video: VideoAsset) =>
     video.thumbnailFilename
-      ? `/api/videos/${video.id}/thumbnail?v=${encodeURIComponent(video.thumbnailUpdatedAt || '')}`
+      ? apiUrl(`/api/videos/${video.id}/thumbnail?v=${encodeURIComponent(video.thumbnailUpdatedAt || '')}`)
       : null;
 
   return (
@@ -251,7 +255,11 @@ export function VideoLibraryView({
                     />
                     <button
                       type="button"
-                      onClick={() => setPreviewVideo(video)}
+                      onClick={() => {
+                        setPreviewUseTranscode(false);
+                        setPreviewFailed(false);
+                        setPreviewVideo(video);
+                      }}
                       aria-label={`Play ${video.originalName}`}
                       className="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors hover:bg-black/40 group cursor-pointer"
                     >
@@ -466,6 +474,7 @@ export function VideoLibraryView({
                 <p className="text-xs text-zinc-400">
                   {previewVideo.width}×{previewVideo.height} ·{' '}
                   {formatDuration(previewVideo.durationSec)} · {formatBytes(previewVideo.sizeBytes)}
+                  {(previewUseTranscode || !isWebNativeVideo(previewVideo)) && ' · Web Transcode'}
                 </p>
               </div>
               <button
@@ -477,14 +486,44 @@ export function VideoLibraryView({
               </button>
             </div>
             <div className="aspect-video w-full bg-black">
-              <video
-                src={`/api/videos/${previewVideo.id}/content`}
-                poster={getVideoThumbSrc(previewVideo) ?? undefined}
-                controls
-                autoPlay
-                loop
-                className="h-full w-full object-contain"
-              />
+              {!previewFailed ? (
+                <video
+                  key={`${previewVideo.id}-${
+                    previewUseTranscode || !isWebNativeVideo(previewVideo) ? 'transcode' : 'native'
+                  }`}
+                  src={getVideoPreviewUrl(previewVideo, previewUseTranscode)}
+                  poster={getVideoThumbSrc(previewVideo) ?? undefined}
+                  controls
+                  autoPlay
+                  loop
+                  playsInline
+                  onError={() => {
+                    if (!previewUseTranscode && isWebNativeVideo(previewVideo)) {
+                      setPreviewUseTranscode(true);
+                    } else {
+                      setPreviewFailed(true);
+                    }
+                  }}
+                  className="h-full w-full object-contain"
+                />
+              ) : (
+                <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center">
+                  <Film className="h-8 w-8 text-zinc-500" />
+                  <p className="text-sm font-medium text-zinc-200">
+                    Unable to load video preview stream
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPreviewFailed(false);
+                      setPreviewUseTranscode(true);
+                    }}
+                    className="rounded-md border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-white/15 cursor-pointer"
+                  >
+                    Retry FFmpeg Preview
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -567,7 +606,7 @@ export function VideoLibraryView({
 
                 {thumbModalVideo.thumbnailFilename && (
                   <a
-                    href={`/api/videos/${thumbModalVideo.id}/thumbnail?download=1`}
+                    href={apiUrl(`/api/videos/${thumbModalVideo.id}/thumbnail?download=1`)}
                     className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.1] bg-white/[0.03] px-3 py-2 text-xs text-zinc-300 hover:bg-white/[0.08] whitespace-nowrap shrink-0"
                   >
                     <Download className="h-3.5 w-3.5" />

@@ -7,6 +7,7 @@ import {
   STORE_FILE,
   ensureDirectories,
 } from './config.ts';
+import { resolveSafeVideoPath } from './validation.ts';
 import type {
   PlatformSettings,
   StreamConfigPublic,
@@ -38,6 +39,9 @@ export interface StoredStreamRecord {
   pid: number | null;
   thumbnailFilename?: string | null;
   thumbnailUpdatedAt?: string | null;
+  youtubeBroadcastId?: string | null;
+  youtubeBroadcastTitle?: string | null;
+  youtubeThumbSyncedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -164,6 +168,9 @@ class StoreManager {
       telemetry: this.liveTelemetry.get(record.id) ?? null,
       thumbnailFilename: record.thumbnailFilename ?? null,
       thumbnailUpdatedAt: record.thumbnailUpdatedAt ?? null,
+      youtubeBroadcastId: record.youtubeBroadcastId ?? null,
+      youtubeBroadcastTitle: record.youtubeBroadcastTitle ?? null,
+      youtubeThumbSyncedAt: record.youtubeThumbSyncedAt ?? null,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };
@@ -215,7 +222,16 @@ class StoreManager {
   }
 
   public getStorageUsedBytes(): number {
-    return this.data.videos.reduce((sum, v) => sum + (v.sizeBytes || 0), 0);
+    return this.data.videos.reduce((sum, v) => {
+      try {
+        if (fs.existsSync(resolveSafeVideoPath(v.storedFilename))) {
+          return sum + (v.sizeBytes || 0);
+        }
+      } catch {
+        // ignore invalid paths
+      }
+      return sum;
+    }, 0);
   }
 
   // Streams

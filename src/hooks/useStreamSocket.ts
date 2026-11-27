@@ -8,7 +8,10 @@ import type {
   VideoAsset,
   VideoQualityPreset,
   WsServerEvent,
+  YouTubeBroadcastItem,
 } from '../types/streaming';
+
+import { apiUrl, getBackendBaseUrl, setBackendBaseUrl, wsUrl } from '../utils/backendUrl';
 
 export type WsConnectionState = 'connecting' | 'connected' | 'disconnected';
 
@@ -22,6 +25,8 @@ export interface StreamConfigPatch {
   quality?: VideoQualityPreset;
   fps?: 30 | 60;
   autoReconnect?: boolean;
+  youtubeBroadcastId?: string | null;
+  youtubeBroadcastTitle?: string | null;
 }
 
 export interface CreateStreamPayload {
@@ -35,14 +40,27 @@ export interface CreateStreamPayload {
   autoReconnect: boolean;
 }
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
+class StaticHostBackendError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StaticHostBackendError';
+  }
+}
+
+async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(apiUrl(path), {
     ...init,
     headers: {
       'Content-Type': 'application/json',
       ...(init?.headers ?? {}),
     },
   });
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html') || response.status === 404) {
+    throw new StaticHostBackendError(
+      'Backend streaming API not found on this domain. Static hosts like Netlify cannot run the Node.js + FFmpeg streaming engine.',
+    );
+  }
   const data = (await response.json().catch(() => ({}))) as { error?: string } & T;
   if (!response.ok) {
     throw new Error(data.error || `Request failed (${response.status})`);
@@ -61,6 +79,9 @@ export interface UploadProgressDetail {
 export function useStreamSocket() {
   const [wsState, setWsState] = useState<WsConnectionState>('connecting');
   const [isLoaded, setIsLoaded] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [isStaticHostDetected, setIsStaticHostDetected] = useState(false);
+  const [backendUrl, setBackendUrlState] = useState<string>(() => getBackendBaseUrl());
   const [streams, setStreams] = useState<StreamConfigPublic[]>([]);
   const [videos, setVideos] = useState<VideoAsset[]>([]);
   const [history, setHistory] = useState<StreamSessionRecord[]>([]);
@@ -71,28 +92,58 @@ export function useStreamSocket() {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const hasActiveStreamRef = useRef(false);
+
+  useEffect(() => {
+    hasActiveStreamRef.current = streams.some(
+      (s) =>
+        s.desiredState === 'running' ||
+        s.status === 'LIVE' ||
+        s.status === 'CONNECTING' ||
+        s.status === 'RECONNECTING',
+    );
+  }, [streams]);
 
   const fetchInitialSnapshot = useCallback(async (attempt = 0) => {
     try {
-      const [streamsRes, videosRes, historyRes, settingsRes, systemRes] = await Promise.all([
-        apiJson<{ streams: StreamConfigPublic[] }>('/api/streams'),
-        apiJson<{ videos: VideoAsset[] }>('/api/videos'),
-        apiJson<{ history: StreamSessionRecord[] }>('/api/history'),
-        apiJson<{ settings: PlatformSettings }>('/api/settings'),
-        apiJson<SystemInfo>('/api/system/info'),
-      ]);
+      const bootstrap = await apiJson<{
+        streams: StreamConfigPublic[];
+        videos: VideoAsset[];
+        history: StreamSessionRecord[];
+        settings: PlatformSettings;
+        logsByStream: Record<string, StreamLogEntry[]>;
+        system: SystemInfo;
+      }>('/api/bootstrap');
       if (!mountedRef.current) return;
-      setStreams(streamsRes.streams);
-      setVideos(videosRes.videos);
-      setHistory(historyRes.history);
-      setSettings(settingsRes.settings);
-      setSystem(systemRes);
+      setConnectionError(null);
+      setIsStaticHostDetected(false);
+      setStreams(bootstrap.streams);
+      setVideos(bootstrap.videos);
+      setHistory(bootstrap.history);
+      setSettings(bootstrap.settings);
+      setLogsByStream((prev) =>
+        Object.keys(prev).length > 0 ? prev : bootstrap.logsByStream,
+      );
+      setSystem(bootstrap.system);
       setIsLoaded(true);
-    } catch {
-      if (mountedRef.current && attempt < 5) {
+    } catch (err) {
+      if (!mountedRef.current) return;
+      if (err instanceof StaticHostBackendError) {
+        setIsStaticHostDetected(true);
+        setConnectionError(err.message);
+        return;
+      }
+      if (attempt < 4) {
+        const delayMs = Math.min(2000, 600 * (attempt + 1));
         window.setTimeout(() => {
           void fetchInitialSnapshot(attempt + 1);
-        }, 1500);
+        }, delayMs);
+      } else {
+        setConnectionError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to reach the LoopCast streaming backend server.',
+        );
       }
     }
   }, []);
@@ -103,14 +154,26 @@ export function useStreamSocket() {
 
     const connect = () => {
       if (!mountedRef.current) return;
+      const existing = wsRef.current;
+      if (
+        existing &&
+        (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)
+      ) {
+        return;
+      }
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
       setWsState('connecting');
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      const socket = new WebSocket(wsUrl());
       wsRef.current = socket;
 
       socket.onopen = () => {
         if (!mountedRef.current) return;
         setWsState('connected');
+        setConnectionError(null);
+        setIsStaticHostDetected(false);
       };
 
       socket.onmessage = (event) => {
@@ -187,9 +250,13 @@ export function useStreamSocket() {
       };
 
       socket.onclose = () => {
+        if (wsRef.current === socket) {
+          wsRef.current = null;
+        }
         if (!mountedRef.current) return;
         setWsState('disconnected');
         reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
           connect();
         }, 2500);
       };
@@ -201,14 +268,51 @@ export function useStreamSocket() {
 
     connect();
 
+    const handleResumeSync = () => {
+      if (!mountedRef.current) return;
+      if (document.visibilityState === 'hidden') return;
+      const state = wsRef.current?.readyState;
+      if (state !== WebSocket.OPEN && state !== WebSocket.CONNECTING) {
+        connect();
+      }
+      void fetchInitialSnapshot();
+    };
+
+    document.addEventListener('visibilitychange', handleResumeSync);
+    window.addEventListener('online', handleResumeSync);
+
+    // Keep Cloud Run ingress warm past the 60-minute WebSocket ceiling while broadcasting
+    const keepaliveTimer = window.setInterval(() => {
+      if (!mountedRef.current || !hasActiveStreamRef.current) return;
+      void fetch(apiUrl('/api/health?keepalive=client'), { cache: 'no-store' }).catch(() => {});
+    }, 180_000);
+
     return () => {
       mountedRef.current = false;
+      document.removeEventListener('visibilitychange', handleResumeSync);
+      window.removeEventListener('online', handleResumeSync);
+      window.clearInterval(keepaliveTimer);
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
       }
       wsRef.current?.close();
     };
-  }, [fetchInitialSnapshot]);
+  }, [fetchInitialSnapshot, backendUrl]);
+
+  const retryConnection = useCallback(
+    (nextBackendUrl?: string | null) => {
+      if (nextBackendUrl !== undefined) {
+        const saved = setBackendBaseUrl(nextBackendUrl);
+        setBackendUrlState(saved);
+      }
+      setConnectionError(null);
+      setIsStaticHostDetected(false);
+      wsRef.current?.close();
+      wsRef.current = null;
+      void fetchInitialSnapshot(0);
+    },
+    [fetchInitialSnapshot],
+  );
 
   const createStream = useCallback(async (payload: CreateStreamPayload) => {
     const res = await apiJson<{ stream: StreamConfigPublic }>('/api/streams', {
@@ -302,39 +406,96 @@ export function useStreamSocket() {
 
       const startTimeMs = Date.now();
       let completedBytes = 0;
+      const inFlightBytes = new Map<number, number>();
       let nextChunkIndex = 0;
 
       const emitProgress = (phase: 'uploading' | 'processing') => {
+        let activeLoaded = 0;
+        for (const v of inFlightBytes.values()) {
+          activeLoaded += v;
+        }
+        const totalUploaded = Math.min(totalBytes, completedBytes + activeLoaded);
         const elapsedSec = Math.max(0.1, (Date.now() - startTimeMs) / 1000);
-        const speedBytesPerSec = completedBytes / elapsedSec;
-        const pct = totalBytes > 0 ? Math.min(100, Math.round((completedBytes / totalBytes) * 100)) : 100;
+        const speedBytesPerSec = totalUploaded / elapsedSec;
+        const pct =
+          totalBytes > 0 ? Math.min(100, Math.round((totalUploaded / totalBytes) * 100)) : 100;
         onProgress(pct, {
           percent: pct,
-          uploadedBytes: completedBytes,
+          uploadedBytes: totalUploaded,
           totalBytes,
           speedBytesPerSec,
           phase,
         });
       };
 
-      const uploadSingleChunkWithRetry = async (start: number, end: number) => {
+      const sendChunkXhr = (chunkIdx: number, start: number, blob: Blob) =>
+        new Promise<void>((resolve, reject) => {
+          if (signal?.aborted) {
+            reject(new DOMException('Upload cancelled', 'AbortError'));
+            return;
+          }
+
+          const xhr = new XMLHttpRequest();
+          xhr.open('PUT', apiUrl(`/api/videos/upload/${uploadId}/chunk?offset=${start}`));
+          xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+          xhr.timeout = 90_000;
+
+          const onAbort = () => {
+            xhr.abort();
+            reject(new DOMException('Upload cancelled', 'AbortError'));
+          };
+          signal?.addEventListener('abort', onAbort, { once: true });
+
+          const cleanup = () => {
+            signal?.removeEventListener('abort', onAbort);
+            inFlightBytes.delete(chunkIdx);
+          };
+
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable) {
+              inFlightBytes.set(chunkIdx, Math.min(blob.size, ev.loaded));
+              emitProgress('uploading');
+            }
+          };
+
+          xhr.onload = () => {
+            cleanup();
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve();
+              return;
+            }
+            let message = `Chunk upload failed (${xhr.status})`;
+            try {
+              const parsed = JSON.parse(xhr.responseText) as { error?: string };
+              if (parsed.error) message = parsed.error;
+            } catch {
+              // ignore non-JSON body
+            }
+            reject(new Error(message));
+          };
+
+          xhr.onerror = () => {
+            cleanup();
+            reject(new Error('Network interruption during chunk upload.'));
+          };
+
+          xhr.ontimeout = () => {
+            cleanup();
+            reject(new Error('Chunk upload timed out.'));
+          };
+
+          xhr.send(blob);
+        });
+
+      const uploadSingleChunkWithRetry = async (chunkIdx: number, start: number, end: number) => {
         const blob = file.slice(start, end);
         let lastErr: unknown;
-        for (let attempt = 0; attempt < 3; attempt++) {
+        for (let attempt = 0; attempt < 5; attempt++) {
           if (signal?.aborted) {
             throw new DOMException('Upload cancelled', 'AbortError');
           }
           try {
-            const resp = await fetch(`/api/videos/upload/${uploadId}/chunk?offset=${start}`, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/octet-stream' },
-              body: blob,
-              signal,
-            });
-            if (!resp.ok) {
-              const errData = (await resp.json().catch(() => ({}))) as { error?: string };
-              throw new Error(errData.error || `Chunk upload failed (${resp.status})`);
-            }
+            await sendChunkXhr(chunkIdx, start, blob);
             completedBytes += end - start;
             emitProgress('uploading');
             return;
@@ -343,7 +504,7 @@ export function useStreamSocket() {
               throw err;
             }
             lastErr = err;
-            await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+            await new Promise((r) => setTimeout(r, Math.min(5000, 700 * (attempt + 1))));
           }
         }
         throw lastErr instanceof Error ? lastErr : new Error('Chunk upload failed.');
@@ -357,7 +518,7 @@ export function useStreamSocket() {
             while (nextChunkIndex < chunks.length) {
               const idx = nextChunkIndex++;
               const { start, end } = chunks[idx];
-              await uploadSingleChunkWithRetry(start, end);
+              await uploadSingleChunkWithRetry(idx, start, end);
             }
           }),
         );
@@ -372,7 +533,7 @@ export function useStreamSocket() {
         );
         return completed.video;
       } catch (err) {
-        void fetch(`/api/videos/upload/${uploadId}`, { method: 'DELETE' }).catch(() => {});
+        void fetch(apiUrl(`/api/videos/upload/${uploadId}`), { method: 'DELETE' }).catch(() => {});
         if (err instanceof DOMException && err.name === 'AbortError') {
           throw new Error('Upload cancelled.');
         }
@@ -385,7 +546,7 @@ export function useStreamSocket() {
   const uploadStreamThumbnail = useCallback(async (streamId: string, file: File) => {
     const formData = new FormData();
     formData.append('thumbnail', file);
-    const response = await fetch(`/api/streams/${streamId}/thumbnail`, {
+    const response = await fetch(apiUrl(`/api/streams/${streamId}/thumbnail`), {
       method: 'POST',
       body: formData,
     });
@@ -410,7 +571,7 @@ export function useStreamSocket() {
   const uploadVideoThumbnail = useCallback(async (videoId: string, file: File) => {
     const formData = new FormData();
     formData.append('thumbnail', file);
-    const response = await fetch(`/api/videos/${videoId}/thumbnail`, {
+    const response = await fetch(apiUrl(`/api/videos/${videoId}/thumbnail`), {
       method: 'POST',
       body: formData,
     });
@@ -432,9 +593,44 @@ export function useStreamSocket() {
     return res.video;
   }, []);
 
+  const fetchYoutubeBroadcasts = useCallback(async (accessToken: string) => {
+    const res = await apiJson<{ broadcasts: YouTubeBroadcastItem[] }>('/api/youtube/broadcasts', {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+    return res.broadcasts;
+  }, []);
+
+  const pushThumbnailToYoutube = useCallback(
+    async (
+      streamId: string,
+      accessToken: string,
+      broadcastId: string,
+      broadcastTitle?: string | null,
+    ) => {
+      const res = await apiJson<{ stream: StreamConfigPublic }>(
+        `/api/streams/${streamId}/youtube-thumbnail`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({ broadcastId, broadcastTitle }),
+        },
+      );
+      return res.stream;
+    },
+    [],
+  );
+
   return {
     wsState,
     isLoaded,
+    connectionError,
+    isStaticHostDetected,
+    backendUrl,
+    retryConnection,
     streams,
     videos,
     history,
@@ -455,5 +651,7 @@ export function useStreamSocket() {
     deleteStreamThumbnail,
     uploadVideoThumbnail,
     captureVideoThumbnail,
+    fetchYoutubeBroadcasts,
+    pushThumbnailToYoutube,
   };
 }
