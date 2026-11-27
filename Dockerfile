@@ -7,10 +7,10 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY package.json package-lock.json* ./
-RUN npm install --no-audit --no-fund
+RUN npm install --include=dev --no-audit --no-fund
 
 COPY . .
-RUN npm run build
+RUN npm run build && mkdir -p data storage/videos storage/thumbnails
 
 ENV NODE_ENV=production
 ENV PORT=3000

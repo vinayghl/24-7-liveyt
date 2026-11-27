@@ -1,0 +1,11 @@
+node_modules
+dist
+data
+storage
+.git
+.env
+.env.*
+!.env.example
+*.log
+npm-debug.log*
+public/assets/aistudio

@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: loopcast-studio
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: STREAM_KEY_SECRET
+        generateValue: true
+      - key: MAX_UPLOAD_MB
+        value: "4096"
+      - key: MAX_STORAGE_MB
+        value: "25600"
