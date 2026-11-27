@@ -17,6 +17,7 @@ import {
   MAX_UPLOAD_MB,
   PORT,
   THUMBNAILS_DIR,
+  UPLOAD_CHUNK_BYTES,
   VIDEOS_DIR,
   ensureDirectories,
 } from './server/config.ts';
@@ -347,6 +348,204 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: message });
       }
     });
+  });
+
+  // Chunked Resumable Video Upload API (bypasses Cloud Run 32 MB single-request limit for 1 GB+ videos)
+  interface ChunkUploadSession {
+    id: string;
+    originalName: string;
+    mimeType: string;
+    ext: string;
+    tempFilename: string;
+    expectedSize: number;
+    createdAtMs: number;
+  }
+
+  const activeChunkUploads = new Map<string, ChunkUploadSession>();
+
+  app.post('/api/videos/upload/init', async (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const rawFilename = typeof body.filename === 'string' ? body.filename : '';
+    const sizeBytes = typeof body.sizeBytes === 'number' ? body.sizeBytes : Number(body.sizeBytes);
+    const mimeType = typeof body.mimeType === 'string' && body.mimeType ? body.mimeType : 'video/mp4';
+
+    if (!rawFilename.trim()) {
+      res.status(400).json({ error: 'Filename is required.' });
+      return;
+    }
+
+    const ext = path.extname(rawFilename).toLowerCase();
+    if (!ALLOWED_VIDEO_EXTENSIONS.has(ext)) {
+      res.status(400).json({ error: 'Unsupported video format. Allowed formats: MP4, MOV, MKV.' });
+      return;
+    }
+
+    if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+      res.status(400).json({ error: 'Video file appears to be empty.' });
+      return;
+    }
+
+    if (sizeBytes > MAX_UPLOAD_BYTES) {
+      res.status(413).json({
+        error: `File exceeds the maximum allowed upload size of ${MAX_UPLOAD_MB} MB.`,
+      });
+      return;
+    }
+
+    const projectedTotal = store.getStorageUsedBytes() + sizeBytes;
+    if (projectedTotal > MAX_STORAGE_BYTES) {
+      res.status(413).json({
+        error: `Uploading this file exceeds the ${MAX_STORAGE_MB} MB total server storage quota. Delete unused videos first.`,
+      });
+      return;
+    }
+
+    const uploadId = `up_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+    const tempFilename = `.tmp_${uploadId}${ext}`;
+    const tempPath = resolveSafeVideoPath(tempFilename);
+
+    try {
+      ensureDirectories();
+      const fh = await fs.promises.open(tempPath, 'w');
+      await fh.close();
+      activeChunkUploads.set(uploadId, {
+        id: uploadId,
+        originalName: path.basename(rawFilename).slice(0, 180),
+        mimeType,
+        ext,
+        tempFilename,
+        expectedSize: Math.floor(sizeBytes),
+        createdAtMs: Date.now(),
+      });
+      res.status(201).json({
+        uploadId,
+        chunkSizeBytes: UPLOAD_CHUNK_BYTES,
+      });
+    } catch (err) {
+      fs.unlink(tempPath, () => {});
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to initialize upload storage.',
+      });
+    }
+  });
+
+  app.put(
+    '/api/videos/upload/:uploadId/chunk',
+    express.raw({ type: 'application/octet-stream', limit: '8mb' }),
+    async (req, res) => {
+      const session = activeChunkUploads.get(req.params.uploadId);
+      if (!session) {
+        res.status(404).json({ error: 'Upload session expired or not found.' });
+        return;
+      }
+
+      const offset = Number(req.query.offset);
+      if (!Number.isInteger(offset) || offset < 0 || offset >= session.expectedSize) {
+        res.status(400).json({ error: 'Invalid chunk byte offset.' });
+        return;
+      }
+
+      const chunk = req.body;
+      if (!Buffer.isBuffer(chunk) || chunk.length === 0) {
+        res.status(400).json({ error: 'Empty chunk payload.' });
+        return;
+      }
+
+      if (offset + chunk.length > session.expectedSize) {
+        res.status(400).json({ error: 'Chunk exceeds declared file size.' });
+        return;
+      }
+
+      const tempPath = resolveSafeVideoPath(session.tempFilename);
+      let fh: fs.promises.FileHandle | null = null;
+      try {
+        fh = await fs.promises.open(tempPath, 'r+');
+        await fh.write(chunk, 0, chunk.length, offset);
+        res.json({ ok: true, offset, bytesWritten: chunk.length });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed writing video chunk to disk.',
+        });
+      } finally {
+        if (fh) {
+          await fh.close().catch(() => {});
+        }
+      }
+    },
+  );
+
+  app.post('/api/videos/upload/:uploadId/complete', async (req, res) => {
+    const session = activeChunkUploads.get(req.params.uploadId);
+    if (!session) {
+      res.status(404).json({ error: 'Upload session expired or not found.' });
+      return;
+    }
+
+    const tempPath = resolveSafeVideoPath(session.tempFilename);
+    const storedFilename = `vid_${Date.now()}_${crypto.randomUUID().slice(0, 8)}${session.ext}`;
+    const finalPath = resolveSafeVideoPath(storedFilename);
+
+    try {
+      const stat = await fs.promises.stat(tempPath);
+      if (stat.size !== session.expectedSize) {
+        throw new Error(
+          `Incomplete upload (${stat.size} of ${session.expectedSize} bytes received). Please retry.`,
+        );
+      }
+
+      await fs.promises.rename(tempPath, finalPath);
+      activeChunkUploads.delete(session.id);
+
+      const meta = await probeVideoFile(finalPath);
+      const video: VideoAsset = {
+        id: `vid_${crypto.randomUUID().slice(0, 8)}`,
+        originalName: session.originalName,
+        storedFilename,
+        mimeType: session.mimeType,
+        sizeBytes: stat.size,
+        durationSec: meta.durationSec,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        videoCodec: meta.videoCodec,
+        audioCodec: meta.audioCodec,
+        hasAudio: meta.hasAudio,
+        bitrateKbps: meta.bitrateKbps,
+        uploadedAt: new Date().toISOString(),
+      };
+
+      store.addVideo(video);
+      try {
+        await generateAndAttachVideoThumbnail(video);
+      } catch {
+        // Non-fatal if frame extraction fails
+      }
+      const refreshed = store.getVideoById(video.id) ?? video;
+      broadcastWs({ type: 'videos:updated', payload: store.getVideos() });
+      broadcastWs({ type: 'system:updated', payload: buildSystemInfo() });
+      res.status(201).json({ video: refreshed });
+    } catch (err) {
+      activeChunkUploads.delete(session.id);
+      fs.unlink(tempPath, () => {});
+      fs.unlink(finalPath, () => {});
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to finalize uploaded video.',
+      });
+    }
+  });
+
+  app.delete('/api/videos/upload/:uploadId', (req, res) => {
+    const session = activeChunkUploads.get(req.params.uploadId);
+    if (session) {
+      activeChunkUploads.delete(session.id);
+      try {
+        const tempPath = resolveSafeVideoPath(session.tempFilename);
+        fs.unlink(tempPath, () => {});
+      } catch {
+        // ignore
+      }
+    }
+    res.json({ cancelled: true });
   });
 
   app.get('/api/videos/:id/content', (req, res) => {
@@ -852,8 +1051,17 @@ async function startServer(): Promise<void> {
     res.status(500).json({ error: err.message || 'Internal server error.' });
   });
 
-  // Mount Vite in dev or serve dist/ in production
-  if (process.env.NODE_ENV !== 'production') {
+  // Mount Vite only when explicitly running in dev mode (`tsx server.ts` / `npm run dev`).
+  // In production or deployed `node server.ts`, always serve the compiled `dist/` bundle.
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const distIndex = path.resolve(distDir, 'index.html');
+  const isDevRuntime =
+    process.env.NODE_ENV !== 'production' &&
+    (process.env.npm_lifecycle_event === 'dev' ||
+      process.argv.some((arg) => arg.includes('tsx')) ||
+      !fs.existsSync(distIndex));
+
+  if (isDevRuntime) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -861,15 +1069,34 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
+    app.use(express.static(distDir, { maxAge: '1h', index: false }));
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/') || req.path.startsWith('/assets/')) {
+        res.status(404).end();
+        return;
+      }
+      if (!fs.existsSync(distIndex)) {
+        res.status(500).send('Application build missing. Run npm run build.');
+        return;
+      }
+      res.sendFile(distIndex);
     });
   }
 
   server.listen(PORT, '0.0.0.0', async () => {
-    console.log(`LoopCast Studio server running on http://0.0.0.0:${PORT}`);
+    console.log(
+      `LoopCast Studio server running on http://0.0.0.0:${PORT} (${isDevRuntime ? 'dev' : 'production'})`,
+    );
+    // Clean up any stale temporary upload files left from prior restarts
+    try {
+      for (const entry of fs.readdirSync(VIDEOS_DIR)) {
+        if (entry.startsWith('.tmp_')) {
+          fs.unlink(path.join(VIDEOS_DIR, entry), () => {});
+        }
+      }
+    } catch {
+      // ignore
+    }
     // Backfill thumbnails for any previously uploaded videos
     for (const v of store.getVideos()) {
       const hasFile =

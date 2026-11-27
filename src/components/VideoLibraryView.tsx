@@ -12,6 +12,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import type { UploadProgressDetail } from '../hooks/useStreamSocket';
 import type { StreamConfigPublic, VideoAsset } from '../types/streaming';
 import { formatBytes, formatDuration, formatTimestamp } from '../utils/format';
 import { ThumbnailFrame } from './ThumbnailFrame';
@@ -24,7 +25,11 @@ interface VideoLibraryViewProps {
   storageUsedBytes: number;
   storageLimitBytes: number;
   maxUploadBytes: number;
-  onUploadVideo: (file: File, onProgress: (pct: number) => void) => Promise<VideoAsset>;
+  onUploadVideo: (
+    file: File,
+    onProgress: (pct: number, detail?: UploadProgressDetail) => void,
+    signal?: AbortSignal,
+  ) => Promise<VideoAsset>;
   onDeleteVideo: (videoId: string) => Promise<void>;
   onSelectForStream: (streamId: string, videoId: string) => Promise<void>;
   onUploadVideoThumbnail: (videoId: string, file: File) => Promise<VideoAsset>;

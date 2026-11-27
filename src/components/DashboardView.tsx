@@ -18,7 +18,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { StreamConfigPatch } from '../hooks/useStreamSocket';
+import type { StreamConfigPatch, UploadProgressDetail } from '../hooks/useStreamSocket';
 import type {
   StreamConfigPublic,
   StreamLogEntry,
@@ -42,7 +42,11 @@ interface DashboardViewProps {
   onStopStream: (streamId: string) => Promise<StreamConfigPublic>;
   onRestartStream: (streamId: string) => Promise<StreamConfigPublic>;
   onClearLogs: (streamId: string) => Promise<void>;
-  onUploadVideo: (file: File, onProgress: (pct: number) => void) => Promise<VideoAsset>;
+  onUploadVideo: (
+    file: File,
+    onProgress: (pct: number, detail?: UploadProgressDetail) => void,
+    signal?: AbortSignal,
+  ) => Promise<VideoAsset>;
   onUploadStreamThumbnail: (streamId: string, file: File) => Promise<StreamConfigPublic>;
   onDeleteStreamThumbnail: (streamId: string) => Promise<StreamConfigPublic>;
   onNotify: (kind: 'success' | 'error', text: string) => void;

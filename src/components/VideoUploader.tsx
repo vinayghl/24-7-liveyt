@@ -1,12 +1,17 @@
 import { useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, FileVideo, Upload } from 'lucide-react';
+import { AlertCircle, CheckCircle2, FileVideo, Upload, X } from 'lucide-react';
+import type { UploadProgressDetail } from '../hooks/useStreamSocket';
 import type { VideoAsset } from '../types/streaming';
-import { formatBytes } from '../utils/format';
+import { formatBytes, formatDuration } from '../utils/format';
 
 interface VideoUploaderProps {
   maxUploadBytes: number;
   compact?: boolean;
-  onUpload: (file: File, onProgress: (pct: number) => void) => Promise<VideoAsset>;
+  onUpload: (
+    file: File,
+    onProgress: (pct: number, detail?: UploadProgressDetail) => void,
+    signal?: AbortSignal,
+  ) => Promise<VideoAsset>;
   onUploaded?: (video: VideoAsset) => void;
 }
 
@@ -19,9 +24,12 @@ export function VideoUploader({
   onUploaded,
 }: VideoUploaderProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [detail, setDetail] = useState<UploadProgressDetail | null>(null);
   const [fileName, setFileName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -41,21 +49,39 @@ export function VideoUploader({
       return;
     }
 
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setUploading(true);
     setProgress(0);
+    setDetail(null);
     setFileName(file.name);
 
     try {
-      const created = await onUpload(file, (pct) => setProgress(pct));
+      const created = await onUpload(
+        file,
+        (pct, info) => {
+          setProgress(pct);
+          if (info) setDetail(info);
+        },
+        controller.signal,
+      );
       setSuccessMsg(`Uploaded ${created.originalName} (${formatBytes(created.sizeBytes)})`);
       onUploaded?.(created);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to upload video.');
     } finally {
+      abortRef.current = null;
       setUploading(false);
+      setDetail(null);
       if (inputRef.current) inputRef.current.value = '';
     }
   };
+
+  const etaSec =
+    detail && detail.speedBytesPerSec > 0 && detail.totalBytes > detail.uploadedBytes
+      ? Math.round((detail.totalBytes - detail.uploadedBytes) / detail.speedBytesPerSec)
+      : 0;
 
   return (
     <div className="space-y-2.5">
@@ -89,13 +115,23 @@ export function VideoUploader({
         />
 
         {uploading ? (
-          <div className="space-y-2">
+          <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-3 text-xs">
               <span className="flex items-center gap-2 font-medium text-zinc-200 truncate">
                 <FileVideo className="h-4 w-4 text-rose-400 shrink-0" />
                 <span className="truncate">{fileName}</span>
               </span>
-              <span className="font-mono text-zinc-300 shrink-0">{progress}%</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="font-mono text-zinc-300 tabular-nums">{progress}%</span>
+                <button
+                  type="button"
+                  onClick={() => abortRef.current?.abort()}
+                  title="Cancel upload"
+                  className="rounded p-1 text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
               <div
@@ -103,19 +139,34 @@ export function VideoUploader({
                 style={{ width: `${progress}%` }}
               />
             </div>
-            <p className="text-xs text-zinc-400">
-              {progress < 100
-                ? 'Uploading video stream to server storage...'
-                : 'Inspecting media container with FFprobe...'}
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400">
+              <span>
+                {detail?.phase === 'processing'
+                  ? 'Finalizing file, inspecting with FFprobe & generating thumbnail...'
+                  : detail
+                    ? `${formatBytes(detail.uploadedBytes)} / ${formatBytes(detail.totalBytes)}`
+                    : 'Preparing chunked upload...'}
+              </span>
+              {detail && detail.phase === 'uploading' && detail.speedBytesPerSec > 0 && (
+                <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
+                  {formatBytes(detail.speedBytesPerSec)}/s · ETA {formatDuration(etaSec)}
+                </span>
+              )}
+            </div>
           </div>
         ) : (
           <div
             className={`flex ${
-              compact ? 'flex-row items-center justify-between gap-3' : 'flex-col items-center text-center gap-3'
+              compact
+                ? 'flex-row items-center justify-between gap-3'
+                : 'flex-col items-center text-center gap-3'
             }`}
           >
-            <div className={compact ? 'flex items-center gap-3 min-w-0' : 'flex flex-col items-center gap-2'}>
+            <div
+              className={
+                compact ? 'flex items-center gap-3 min-w-0' : 'flex flex-col items-center gap-2'
+              }
+            >
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-zinc-300">
                 <Upload className="h-4 w-4" />
               </div>
@@ -124,7 +175,7 @@ export function VideoUploader({
                   {compact ? 'Upload MP4, MOV, or MKV' : 'Drop a video file here, or browse'}
                 </p>
                 <p className="text-xs text-zinc-500">
-                  MP4, MOV, MKV · Max {formatBytes(maxUploadBytes)}
+                  MP4, MOV, MKV · Resumable 4 MB chunks · Max {formatBytes(maxUploadBytes)}
                 </p>
               </div>
             </div>

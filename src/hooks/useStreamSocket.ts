@@ -50,6 +50,14 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
+export interface UploadProgressDetail {
+  percent: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+  phase: 'uploading' | 'processing';
+}
+
 export function useStreamSocket() {
   const [wsState, setWsState] = useState<WsConnectionState>('connecting');
   const [isLoaded, setIsLoaded] = useState(false);
@@ -64,7 +72,7 @@ export function useStreamSocket() {
   const reconnectTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
 
-  const fetchInitialSnapshot = useCallback(async () => {
+  const fetchInitialSnapshot = useCallback(async (attempt = 0) => {
     try {
       const [streamsRes, videosRes, historyRes, settingsRes, systemRes] = await Promise.all([
         apiJson<{ streams: StreamConfigPublic[] }>('/api/streams'),
@@ -81,7 +89,11 @@ export function useStreamSocket() {
       setSystem(systemRes);
       setIsLoaded(true);
     } catch {
-      // Initial HTTP fallback errors will retry via WebSocket
+      if (mountedRef.current && attempt < 5) {
+        window.setTimeout(() => {
+          void fetchInitialSnapshot(attempt + 1);
+        }, 1500);
+      }
     }
   }, []);
 
@@ -263,38 +275,109 @@ export function useStreamSocket() {
   }, []);
 
   const uploadVideoWithProgress = useCallback(
-    (file: File, onProgress: (pct: number) => void): Promise<VideoAsset> => {
-      return new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        const formData = new FormData();
-        formData.append('video', file);
+    async (
+      file: File,
+      onProgress: (pct: number, detail?: UploadProgressDetail) => void,
+      signal?: AbortSignal,
+    ): Promise<VideoAsset> => {
+      const initRes = await apiJson<{ uploadId: string; chunkSizeBytes: number }>(
+        '/api/videos/upload/init',
+        {
+          method: 'POST',
+          signal,
+          body: JSON.stringify({
+            filename: file.name,
+            sizeBytes: file.size,
+            mimeType: file.type || 'video/mp4',
+          }),
+        },
+      );
 
-        xhr.upload.onprogress = (event) => {
-          if (event.lengthComputable) {
-            onProgress(Math.round((event.loaded / event.total) * 100));
+      const { uploadId, chunkSizeBytes } = initRes;
+      const totalBytes = file.size;
+      const chunks: Array<{ start: number; end: number }> = [];
+      for (let offset = 0; offset < totalBytes; offset += chunkSizeBytes) {
+        chunks.push({ start: offset, end: Math.min(totalBytes, offset + chunkSizeBytes) });
+      }
+
+      const startTimeMs = Date.now();
+      let completedBytes = 0;
+      let nextChunkIndex = 0;
+
+      const emitProgress = (phase: 'uploading' | 'processing') => {
+        const elapsedSec = Math.max(0.1, (Date.now() - startTimeMs) / 1000);
+        const speedBytesPerSec = completedBytes / elapsedSec;
+        const pct = totalBytes > 0 ? Math.min(100, Math.round((completedBytes / totalBytes) * 100)) : 100;
+        onProgress(pct, {
+          percent: pct,
+          uploadedBytes: completedBytes,
+          totalBytes,
+          speedBytesPerSec,
+          phase,
+        });
+      };
+
+      const uploadSingleChunkWithRetry = async (start: number, end: number) => {
+        const blob = file.slice(start, end);
+        let lastErr: unknown;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (signal?.aborted) {
+            throw new DOMException('Upload cancelled', 'AbortError');
           }
-        };
-
-        xhr.onload = () => {
           try {
-            const parsed = JSON.parse(xhr.responseText || '{}') as {
-              video?: VideoAsset;
-              error?: string;
-            };
-            if (xhr.status >= 200 && xhr.status < 300 && parsed.video) {
-              resolve(parsed.video);
-            } else {
-              reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
+            const resp = await fetch(`/api/videos/upload/${uploadId}/chunk?offset=${start}`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/octet-stream' },
+              body: blob,
+              signal,
+            });
+            if (!resp.ok) {
+              const errData = (await resp.json().catch(() => ({}))) as { error?: string };
+              throw new Error(errData.error || `Chunk upload failed (${resp.status})`);
             }
-          } catch {
-            reject(new Error('Unexpected response from upload server.'));
+            completedBytes += end - start;
+            emitProgress('uploading');
+            return;
+          } catch (err) {
+            if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+              throw err;
+            }
+            lastErr = err;
+            await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
           }
-        };
+        }
+        throw lastErr instanceof Error ? lastErr : new Error('Chunk upload failed.');
+      };
 
-        xhr.onerror = () => reject(new Error('Network error during video upload.'));
-        xhr.open('POST', '/api/videos/upload');
-        xhr.send(formData);
-      });
+      const concurrency = Math.min(2, Math.max(1, chunks.length));
+      try {
+        emitProgress('uploading');
+        await Promise.all(
+          Array.from({ length: concurrency }, async () => {
+            while (nextChunkIndex < chunks.length) {
+              const idx = nextChunkIndex++;
+              const { start, end } = chunks[idx];
+              await uploadSingleChunkWithRetry(start, end);
+            }
+          }),
+        );
+
+        emitProgress('processing');
+        const completed = await apiJson<{ video: VideoAsset }>(
+          `/api/videos/upload/${uploadId}/complete`,
+          {
+            method: 'POST',
+            signal,
+          },
+        );
+        return completed.video;
+      } catch (err) {
+        void fetch(`/api/videos/upload/${uploadId}`, { method: 'DELETE' }).catch(() => {});
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw new Error('Upload cancelled.');
+        }
+        throw err;
+      }
     },
     [],
   );
