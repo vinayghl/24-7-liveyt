@@ -39,6 +39,8 @@ export interface StoredStreamRecord {
   lastLiveAt: string | null;
   reconnectCount: number;
   pid: number | null;
+  playbackPositionSec: number;
+  mediaTimelineSec: number;
   thumbnailFilename?: string | null;
   thumbnailUpdatedAt?: string | null;
   youtubeBroadcastId?: string | null;
@@ -89,6 +91,8 @@ function createInitialStore(): PersistedStore {
         lastLiveAt: null,
         reconnectCount: 0,
         pid: null,
+        playbackPositionSec: 0,
+        mediaTimelineSec: 0,
         createdAt: now,
         updatedAt: now,
       },
@@ -132,6 +136,18 @@ class StoreManager {
                 s.verticalFitMode === 'stretch'
                   ? s.verticalFitMode
                   : 'blur',
+              playbackPositionSec:
+                typeof s.playbackPositionSec === 'number' &&
+                Number.isFinite(s.playbackPositionSec) &&
+                s.playbackPositionSec >= 0
+                  ? s.playbackPositionSec
+                  : 0,
+              mediaTimelineSec:
+                typeof s.mediaTimelineSec === 'number' &&
+                Number.isFinite(s.mediaTimelineSec) &&
+                s.mediaTimelineSec >= 0
+                  ? s.mediaTimelineSec
+                  : 0,
             }))
           : createInitialStore().streams,
         history: Array.isArray(parsed.history) ? parsed.history : [],
@@ -181,6 +197,8 @@ class StoreManager {
       lastLiveAt: record.lastLiveAt,
       reconnectCount: record.reconnectCount,
       pid: record.pid,
+      playbackPositionSec: record.playbackPositionSec ?? 0,
+      mediaTimelineSec: record.mediaTimelineSec ?? 0,
       telemetry: this.liveTelemetry.get(record.id) ?? null,
       thumbnailFilename: record.thumbnailFilename ?? null,
       thumbnailUpdatedAt: record.thumbnailUpdatedAt ?? null,
@@ -282,6 +300,22 @@ class StoreManager {
     Object.assign(stream, patch, { updatedAt: new Date().toISOString() });
     this.persist();
     return stream;
+  }
+
+  public updateStreamPlaybackState(
+    id: string,
+    playbackPositionSec: number,
+    mediaTimelineSec: number,
+    persistToDisk = false,
+  ): void {
+    const stream = this.getStreamById(id);
+    if (!stream) return;
+    stream.playbackPositionSec = Math.round(Math.max(0, playbackPositionSec) * 100) / 100;
+    stream.mediaTimelineSec = Math.round(Math.max(0, mediaTimelineSec) * 100) / 100;
+    if (persistToDisk) {
+      stream.updatedAt = new Date().toISOString();
+      this.persist();
+    }
   }
 
   public deleteStream(id: string): boolean {

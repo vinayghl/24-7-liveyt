@@ -131,6 +131,7 @@ export function DashboardView({
   const authUnsubRef = useRef<(() => void) | null>(null);
   const fgVideoRef = useRef<HTMLVideoElement | null>(null);
   const bgVideoRef = useRef<HTMLVideoElement | null>(null);
+  const didInitialLiveSeekRef = useRef<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -186,6 +187,7 @@ export function DashboardView({
   useEffect(() => {
     setUseTranscodePreview(false);
     setPreviewError(false);
+    didInitialLiveSeekRef.current = null;
   }, [selectedVideo?.id]);
 
   if (!activeStream) {
@@ -609,6 +611,31 @@ export function DashboardView({
                     {selectedVideo.width}×{selectedVideo.height} · {selectedVideo.videoCodec}
                   </span>
                 )}
+                {selectedVideo &&
+                  isRunning &&
+                  typeof activeStream.telemetry?.playbackPositionSec === 'number' &&
+                  isWebNativeVideo(selectedVideo) &&
+                  !useTranscodePreview && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const fg = fgVideoRef.current;
+                        const bg = bgVideoRef.current;
+                        const targetPos = activeStream.telemetry?.playbackPositionSec ?? 0;
+                        if (fg && Number.isFinite(targetPos) && fg.readyState >= 1) {
+                          fg.currentTime = targetPos;
+                          if (bg && bg.readyState >= 1) {
+                            bg.currentTime = targetPos;
+                          }
+                        }
+                      }}
+                      title="Jump preview player to current backend broadcast timestamp (never affects live stream)"
+                      className="inline-flex items-center gap-1 rounded-md border border-white/[0.1] bg-white/[0.04] px-2 py-1 font-mono text-[11px] text-zinc-200 hover:bg-white/[0.08] cursor-pointer"
+                    >
+                      <RotateCw className="h-3 w-3" />
+                      Sync ({formatDuration(activeStream.telemetry.playbackPositionSec)})
+                    </button>
+                  )}
                 {selectedVideo && (
                   <button
                     type="button"
@@ -671,6 +698,24 @@ export function DashboardView({
                           loop={loop}
                           muted={mutedPreview}
                           playsInline
+                          onLoadedMetadata={() => {
+                            const key = `${activeStream.id}:${selectedVideo.id}`;
+                            const livePos =
+                              activeStream.telemetry?.playbackPositionSec ??
+                              activeStream.playbackPositionSec;
+                            if (
+                              isRunning &&
+                              !usingTranscode &&
+                              typeof livePos === 'number' &&
+                              livePos > 1 &&
+                              didInitialLiveSeekRef.current !== key &&
+                              fgVideoRef.current
+                            ) {
+                              didInitialLiveSeekRef.current = key;
+                              fgVideoRef.current.currentTime = livePos;
+                              syncBgVideo();
+                            }
+                          }}
                           onPlay={() => {
                             syncBgVideo();
                             void bgVideoRef.current?.play().catch(() => {});
@@ -749,7 +794,20 @@ export function DashboardView({
             </div>
 
             {/* Live FFmpeg Telemetry Strip */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-white/[0.06] border-t border-white/[0.08] bg-white/[0.015]">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-white/[0.06] border-t border-white/[0.08] bg-white/[0.015]">
+              <div className="px-4 py-2.5">
+                <p className="text-xs text-zinc-500">Playback Position</p>
+                <p className="font-mono text-sm font-medium text-zinc-200 tabular-nums">
+                  {activeStream.telemetry &&
+                  typeof activeStream.telemetry.playbackPositionSec === 'number'
+                    ? `${formatDuration(activeStream.telemetry.playbackPositionSec)}${
+                        selectedVideo?.durationSec
+                          ? ` / ${formatDuration(selectedVideo.durationSec)}`
+                          : ''
+                      }`
+                    : '—'}
+                </p>
+              </div>
               <div className="px-4 py-2.5">
                 <p className="text-xs text-zinc-500">Bitrate</p>
                 <p className="font-mono text-sm font-medium text-zinc-200 tabular-nums">
@@ -769,9 +827,11 @@ export function DashboardView({
                 </p>
               </div>
               <div className="px-4 py-2.5">
-                <p className="text-xs text-zinc-500">Encode Speed</p>
+                <p className="text-xs text-zinc-500">Playout Clock</p>
                 <p className="font-mono text-sm font-medium text-zinc-200 tabular-nums">
-                  {activeStream.telemetry ? activeStream.telemetry.speed : '—'}
+                  {activeStream.telemetry
+                    ? `Loop #${activeStream.telemetry.loopCount ?? 1} · ${activeStream.telemetry.speed}`
+                    : '—'}
                 </p>
               </div>
             </div>

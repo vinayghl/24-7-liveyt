@@ -31,6 +31,14 @@ export interface StreamTelemetry {
   encodedTimeSec: number;
   sizeKb: number;
   updatedAt: string;
+  playbackPositionSec?: number;
+  mediaTimelineSec?: number;
+  loopCount?: number;
+  pipelineStage?: 'live' | 'reconnecting' | 'producer-only' | 'starting';
+  inputFps?: number;
+  droppedFrames?: number;
+  duplicatedFrames?: number;
+  discontinuities?: number;
 }
 
 export interface StreamLogEntry {
@@ -60,6 +68,8 @@ export interface StreamConfigPublic {
   lastLiveAt: string | null;
   reconnectCount: number;
   pid: number | null;
+  playbackPositionSec: number;
+  mediaTimelineSec: number;
   telemetry: StreamTelemetry | null;
   thumbnailFilename?: string | null;
   thumbnailUpdatedAt?: string | null;

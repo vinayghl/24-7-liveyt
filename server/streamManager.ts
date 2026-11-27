@@ -4,6 +4,7 @@ import net from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { computeDestinationFingerprint, decryptSecret, sanitizeLogText } from './crypto.ts';
+import { MpegTsKeyframeGate } from './mpegtsGate.ts';
 import { store, type StoredStreamRecord } from './store.ts';
 import { resolveSafeVideoPath, validateRtmpUrl } from './validation.ts';
 import type {
@@ -13,27 +14,78 @@ import type {
   VideoAsset,
 } from '../src/types/streaming.ts';
 
+interface ParsedFfmpegProgress {
+  frame: number;
+  fps: number;
+  sizeKb: number;
+  encodedTimeSec: number;
+  bitrateKbps: number;
+  speed: string;
+  dup: number;
+  drop: number;
+}
+
 interface ActiveWorker {
   streamId: string;
   sessionId: string;
-  process: ChildProcess | null;
+  video: VideoAsset;
+  videoPath: string;
+  rtmpBaseUrl: string;
+  secretKey: string;
+  destinationFingerprint: string;
+
+  producerProcess: ChildProcess | null;
+  publisherProcess: ChildProcess | null;
+  publisherSpawning: boolean;
+  gate: MpegTsKeyframeGate;
+
+  // Continuous playback timeline ledger (independent of frontend & output reconnects)
+  startOffsetSec: number;
+  baseTimelineOffsetSec: number;
+  currentPlaybackPositionSec: number;
+  currentMediaTimelineSec: number;
+  loopCount: number;
+
+  // Producer health metrics
+  producerStderrBuffer: string;
+  producerLastErrorLine: string | null;
+  producerFrame: number;
+  producerFps: number;
+  producerDropped: number;
+  producerDuped: number;
+  producerLastAdvanceAtMs: number;
+  producerCompletedSinglePlay: boolean;
+
+  // Publisher health metrics
+  publisherStderrBuffer: string;
+  publisherLastErrorLine: string | null;
+  publisherFrame: number;
+  publisherSizeKb: number;
+  publisherBitrateKbps: number;
+  publisherFps: number;
+  publisherEncodedTimeSec: number;
+  publisherSpeed: string;
+  publisherLastAdvanceAtMs: number;
+  publisherConnectedAtMs: number;
+
   stopping: boolean;
   hasBeenLive: boolean;
   tcpConnected: boolean;
   reconnectAttempt: number;
+  producerRestartAttempt: number;
   reconnectTimer: NodeJS.Timeout | null;
+  producerRestartTimer: NodeJS.Timeout | null;
   watchdogTimer: NodeJS.Timeout | null;
-  lastActivityAtMs: number;
-  lastErrorLine: string | null;
-  secretKey: string;
-  destinationFingerprint: string;
-  stderrBuffer: string;
-  rtmpBaseUrl: string;
+  persistTimer: NodeJS.Timeout | null;
 }
 
 const MAX_LOGS_PER_STREAM = 180;
 const MAX_PRE_LIVE_RETRIES = 5;
-const STREAM_STALL_TIMEOUT_MS = 45_000;
+const WATCHDOG_INTERVAL_MS = 5_000;
+const PUBLISHER_STALL_TIMEOUT_MS = 18_000;
+const PUBLISHER_HANDSHAKE_TIMEOUT_MS = 28_000;
+const PRODUCER_FREEZE_TIMEOUT_MS = 20_000;
+const POSITION_PERSIST_INTERVAL_MS = 5_000;
 
 function parseDurationToSeconds(timeStr: string): number {
   const parts = timeStr.split(':');
@@ -42,18 +94,20 @@ function parseDurationToSeconds(timeStr: string): number {
   const m = Number.parseFloat(parts[1]);
   const s = Number.parseFloat(parts[2]);
   if (!Number.isFinite(h) || !Number.isFinite(m) || !Number.isFinite(s)) return 0;
-  return Math.round((h * 3600 + m * 60 + s) * 10) / 10;
+  return Math.max(0, Math.round((h * 3600 + m * 60 + s) * 100) / 100);
 }
 
-function parseFfmpegProgress(line: string): StreamTelemetry | null {
+function parseFfmpegProgress(line: string): ParsedFfmpegProgress | null {
   if (!line.includes('frame=') && !line.includes('time=')) return null;
 
   const frameMatch = line.match(/frame=\s*(\d+)/);
   const fpsMatch = line.match(/fps=\s*([\d.]+)/);
   const sizeMatch = line.match(/(?:size|Lsize)=\s*(\d+)\s*kB/i);
-  const timeMatch = line.match(/time=\s*(\d+:\d+:\d+(?:\.\d+)?)/);
+  const timeMatch = line.match(/time=\s*(-?\d+:\d+:\d+(?:\.\d+)?)/);
   const bitrateMatch = line.match(/bitrate=\s*([\d.]+)\s*kbits\/s/i);
   const speedMatch = line.match(/speed=\s*([^\s]+)/);
+  const dupMatch = line.match(/dup=\s*(\d+)/);
+  const dropMatch = line.match(/drop=\s*(\d+)/);
 
   if (!frameMatch && !timeMatch) return null;
 
@@ -64,7 +118,8 @@ function parseFfmpegProgress(line: string): StreamTelemetry | null {
     encodedTimeSec: timeMatch ? parseDurationToSeconds(timeMatch[1]) : 0,
     bitrateKbps: bitrateMatch ? Math.round(Number.parseFloat(bitrateMatch[1])) : 0,
     speed: speedMatch ? speedMatch[1] : '0x',
-    updatedAt: new Date().toISOString(),
+    dup: dupMatch ? Number.parseInt(dupMatch[1], 10) : 0,
+    drop: dropMatch ? Number.parseInt(dropMatch[1], 10) : 0,
   };
 }
 
@@ -115,10 +170,8 @@ function isUnrecoverableAuthOrConfigError(message: string, tcpConnected: boolean
   ) {
     return true;
   }
-  // If TCP/TLS connected to YouTube and YouTube immediately killed the stream during publish,
-  // it is almost always an invalid or inactive stream key.
   if (tcpConnected && (lower.includes('error in the pull function') || lower.includes('input/output error'))) {
-    return false; // allow up to MAX_PRE_LIVE_RETRIES, then present clear diagnostic
+    return false;
   }
   return false;
 }
@@ -140,13 +193,17 @@ function formatFriendlyError(rawError: string, tcpConnected: boolean, rtmpBaseUr
   return rawError;
 }
 
-function buildFfmpegArgs(
+function buildProducerArgs(
   stream: StoredStreamRecord,
   video: VideoAsset,
   videoPath: string,
-  rtmpDestination: string,
+  startOffsetSec: number,
 ): { args: string[]; width: number; height: number; fitMode: 'blur' | 'crop' | 'stretch' } {
   const args: string[] = ['-hide_banner', '-loglevel', 'verbose', '-fflags', '+genpts', '-re'];
+
+  if (startOffsetSec > 0.2) {
+    args.push('-ss', startOffsetSec.toFixed(3));
+  }
 
   if (stream.loop) {
     args.push('-stream_loop', '-1');
@@ -167,7 +224,8 @@ function buildFfmpegArgs(
     effectiveQuality === '1080p' ? '4500k' : effectiveQuality === '720p' ? '3000k' : '1800k';
   const bufSize =
     effectiveQuality === '1080p' ? '9000k' : effectiveQuality === '720p' ? '6000k' : '3600k';
-  const gop = stream.fps * 2;
+  // 1-second IDR keyframe interval enables sub-second zero-replay output attachment on reconnect
+  const gop = stream.fps;
   const fitMode: 'blur' | 'crop' | 'stretch' =
     stream.verticalFitMode === 'crop' || stream.verticalFitMode === 'stretch'
       ? stream.verticalFitMode
@@ -235,8 +293,56 @@ function buildFfmpegArgs(
     '128k',
     '-ar',
     '44100',
-    '-avoid_negative_ts',
-    'make_zero',
+    '-ac',
+    '2',
+    '-muxdelay',
+    '0',
+    '-muxpreload',
+    '0',
+    '-mpegts_flags',
+    '+resend_headers',
+    '-pat_period',
+    '0.1',
+    '-max_muxing_queue_size',
+    '1024',
+    '-f',
+    'mpegts',
+    'pipe:1',
+  );
+
+  return { args, width: outW, height: outH, fitMode };
+}
+
+function buildPublisherArgs(timelineOffsetSec: number, rtmpDestination: string): string[] {
+  return [
+    '-hide_banner',
+    '-loglevel',
+    'verbose',
+    '-fflags',
+    '+nobuffer',
+    '-flags',
+    'low_delay',
+    '-analyzeduration',
+    '2000000',
+    '-probesize',
+    '2097152',
+    '-copyts',
+    '-f',
+    'mpegts',
+    '-i',
+    'pipe:0',
+    '-map',
+    '0:v:0',
+    '-map',
+    '0:a:0',
+    '-c:v',
+    'copy',
+    '-c:a',
+    'copy',
+    '-bsf:a',
+    'aac_adtstoasc',
+    '-output_ts_offset',
+    Math.max(0, timelineOffsetSec).toFixed(3),
     '-max_muxing_queue_size',
     '1024',
     '-flvflags',
@@ -244,8 +350,40 @@ function buildFfmpegArgs(
     '-f',
     'flv',
     rtmpDestination,
-  );
-  return { args, width: outW, height: outH, fitMode };
+  ];
+}
+
+function killProcessGracefully(proc: ChildProcess | null, timeoutMs = 2500): Promise<void> {
+  if (!proc || proc.killed || proc.exitCode !== null || proc.signalCode !== null) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(forceTimer);
+      resolve();
+    };
+
+    const forceTimer = setTimeout(() => {
+      if (!proc.killed && proc.exitCode === null) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+      finish();
+    }, timeoutMs);
+
+    proc.once('close', finish);
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      finish();
+    }
+  });
 }
 
 class StreamManager extends EventEmitter {
@@ -274,7 +412,7 @@ class StreamManager extends EventEmitter {
           this.appendLog(
             stream.id,
             'warn',
-            'Broadcast supervisor detected stopped worker while 24/7 mode is active. Relaunching FFmpeg...',
+            'Broadcast supervisor detected stopped worker while 24/7 mode is active. Resuming from saved playback position...',
           );
           void this.relaunchFromSupervisor(stream.id);
         }
@@ -287,7 +425,6 @@ class StreamManager extends EventEmitter {
     if (this.startingIds.has(streamId) || this.workers.has(streamId) || this.isShuttingDown) {
       return;
     }
-    this.startingIds.add(streamId);
     try {
       await this.startStream(streamId);
     } catch (err) {
@@ -305,8 +442,6 @@ class StreamManager extends EventEmitter {
       });
       this.appendLog(streamId, isPermanentConfigError ? 'error' : 'warn', message);
       this.emitStreamUpdate(streamId);
-    } finally {
-      this.startingIds.delete(streamId);
     }
   }
 
@@ -326,7 +461,7 @@ class StreamManager extends EventEmitter {
           durationSec,
           finalStatus: willResume ? 'STOPPED' : 'ERROR',
           stopReason: willResume
-            ? 'Server restarted (auto-resuming)'
+            ? 'Server restarted (auto-resuming from saved position)'
             : 'Server restarted unexpectedly',
         });
       }
@@ -335,10 +470,11 @@ class StreamManager extends EventEmitter {
     const streams = store.getStoredStreams();
     for (const stream of streams) {
       if (stream.desiredState === 'running') {
+        const resumePos = Math.round(stream.playbackPositionSec ?? 0);
         this.appendLog(
           stream.id,
           'info',
-          'Server recovery detected active 24/7 broadcast configuration. Resuming worker...',
+          `Server recovery detected active 24/7 broadcast configuration. Resuming at ${resumePos}s...`,
         );
         await this.relaunchFromSupervisor(stream.id);
       } else if (stream.status !== 'OFFLINE' && stream.status !== 'ERROR') {
@@ -409,6 +545,73 @@ class StreamManager extends EventEmitter {
     this.emit('history:updated', store.getHistory());
   }
 
+  private updateContinuousClock(worker: ActiveWorker, fallbackElapsedSec = 0): void {
+    const stream = store.getStreamById(worker.streamId);
+    if (!stream) return;
+
+    const gateStats = worker.gate.getStats();
+    const producerElapsed = Math.max(gateStats.unwrappedElapsedSec, fallbackElapsedSec);
+    const rawPos = worker.startOffsetSec + producerElapsed;
+    const duration = worker.video.durationSec;
+
+    if (duration > 0) {
+      if (stream.loop) {
+        worker.currentPlaybackPositionSec = rawPos % duration;
+        worker.loopCount = Math.floor(rawPos / duration) + 1;
+      } else {
+        worker.currentPlaybackPositionSec = Math.min(duration, rawPos);
+        worker.loopCount = 1;
+      }
+    } else {
+      worker.currentPlaybackPositionSec = rawPos;
+      worker.loopCount = 1;
+    }
+
+    worker.currentMediaTimelineSec = worker.baseTimelineOffsetSec + producerElapsed;
+    store.updateStreamPlaybackState(
+      worker.streamId,
+      worker.currentPlaybackPositionSec,
+      worker.currentMediaTimelineSec,
+      false,
+    );
+  }
+
+  private emitCompositeTelemetry(worker: ActiveWorker): void {
+    const stream = store.getStreamById(worker.streamId);
+    if (!stream || worker.stopping) return;
+
+    const gateStats = worker.gate.getStats();
+    const pipelineStage: StreamTelemetry['pipelineStage'] =
+      worker.publisherProcess && stream.status === 'LIVE'
+        ? 'live'
+        : worker.reconnectTimer || stream.status === 'RECONNECTING'
+          ? 'reconnecting'
+          : worker.publisherProcess
+            ? 'starting'
+            : 'producer-only';
+
+    const telemetry: StreamTelemetry = {
+      frame: worker.publisherFrame || worker.producerFrame,
+      fps: worker.publisherFps || worker.producerFps,
+      bitrateKbps: worker.publisherBitrateKbps || worker.video.bitrateKbps,
+      speed: worker.publisherProcess ? worker.publisherSpeed : '1.00x (Playout)',
+      encodedTimeSec: Math.round(worker.currentMediaTimelineSec * 10) / 10,
+      sizeKb: worker.publisherSizeKb,
+      updatedAt: new Date().toISOString(),
+      playbackPositionSec: Math.round(worker.currentPlaybackPositionSec * 10) / 10,
+      mediaTimelineSec: Math.round(worker.currentMediaTimelineSec * 10) / 10,
+      loopCount: worker.loopCount,
+      pipelineStage,
+      inputFps: worker.producerFps,
+      droppedFrames: worker.producerDropped,
+      duplicatedFrames: worker.producerDuped,
+      discontinuities: gateStats.discontinuities,
+    };
+
+    store.setTelemetry(worker.streamId, telemetry);
+    this.emit('stream:telemetry', { streamId: worker.streamId, telemetry });
+  }
+
   private async resolveReachableRtmpUrl(
     streamId: string,
     rawRtmpUrl: string,
@@ -422,7 +625,6 @@ class StreamManager extends EventEmitter {
       return rawRtmpUrl;
     }
 
-    // Automatic fallback from blocked YouTube RTMP (port 1935) to encrypted RTMPS (port 443)
     const fallbackRtmps = toYoutubeRtmpsFallback(rawRtmpUrl);
     if (fallbackRtmps) {
       const rtmpsParsed = new URL(fallbackRtmps);
@@ -455,157 +657,300 @@ class StreamManager extends EventEmitter {
   }
 
   public async startStream(streamId: string): Promise<StreamConfigPublic> {
-    const stream = store.getStreamById(streamId);
-    if (!stream) {
-      throw new Error('Stream configuration not found.');
-    }
-
-    if (this.workers.has(streamId)) {
+    if (this.startingIds.has(streamId) || this.workers.has(streamId)) {
       throw Object.assign(new Error('This stream already has an active broadcast worker.'), {
         statusCode: 409,
       });
     }
 
-    const rtmpCheck = validateRtmpUrl(stream.rtmpUrl);
-    if (!rtmpCheck.valid || !rtmpCheck.normalized) {
-      throw Object.assign(new Error(rtmpCheck.error || 'Invalid RTMP URL.'), { statusCode: 400 });
-    }
-
-    if (!stream.encryptedStreamKey) {
-      throw Object.assign(new Error('YouTube Stream Key is not configured for this stream.'), {
-        statusCode: 400,
-      });
-    }
-
-    let secretKey = '';
+    this.startingIds.add(streamId);
     try {
-      secretKey = decryptSecret(stream.encryptedStreamKey);
-    } catch {
-      throw Object.assign(
-        new Error('Failed to decrypt saved stream key. Please re-enter your YouTube Stream Key.'),
-        { statusCode: 400 },
-      );
-    }
+      const stream = store.getStreamById(streamId);
+      if (!stream) {
+        throw new Error('Stream configuration not found.');
+      }
 
-    if (!stream.videoId) {
-      throw Object.assign(new Error('Please select or upload a video before starting the broadcast.'), {
-        statusCode: 400,
-      });
-    }
+      const rtmpCheck = validateRtmpUrl(stream.rtmpUrl);
+      if (!rtmpCheck.valid || !rtmpCheck.normalized) {
+        throw Object.assign(new Error(rtmpCheck.error || 'Invalid RTMP URL.'), { statusCode: 400 });
+      }
 
-    const video = store.getVideoById(stream.videoId);
-    if (!video) {
-      throw Object.assign(new Error('Selected video was not found in the library.'), { statusCode: 404 });
-    }
+      if (!stream.encryptedStreamKey) {
+        throw Object.assign(new Error('YouTube Stream Key is not configured for this stream.'), {
+          statusCode: 400,
+        });
+      }
 
-    const videoPath = resolveSafeVideoPath(video.storedFilename);
-    if (!fs.existsSync(videoPath)) {
-      throw Object.assign(new Error('Video file is missing from server storage.'), { statusCode: 404 });
-    }
+      let secretKey = '';
+      try {
+        secretKey = decryptSecret(stream.encryptedStreamKey);
+      } catch {
+        throw Object.assign(
+          new Error('Failed to decrypt saved stream key. Please re-enter your YouTube Stream Key.'),
+          { statusCode: 400 },
+        );
+      }
 
-    if (stream.destinationFingerprint) {
-      for (const active of this.workers.values()) {
-        if (active.destinationFingerprint === stream.destinationFingerprint) {
-          throw Object.assign(
-            new Error('Another active stream is already broadcasting to this YouTube stream key.'),
-            { statusCode: 409 },
-          );
+      if (!stream.videoId) {
+        throw Object.assign(new Error('Please select or upload a video before starting the broadcast.'), {
+          statusCode: 400,
+        });
+      }
+
+      const video = store.getVideoById(stream.videoId);
+      if (!video) {
+        throw Object.assign(new Error('Selected video was not found in the library.'), { statusCode: 404 });
+      }
+
+      const videoPath = resolveSafeVideoPath(video.storedFilename);
+      if (!fs.existsSync(videoPath)) {
+        throw Object.assign(new Error('Video file is missing from server storage.'), { statusCode: 404 });
+      }
+
+      if (stream.destinationFingerprint) {
+        for (const active of this.workers.values()) {
+          if (active.destinationFingerprint === stream.destinationFingerprint) {
+            throw Object.assign(
+              new Error('Another active stream is already broadcasting to this YouTube stream key.'),
+              { statusCode: 409 },
+            );
+          }
         }
       }
+
+      const effectiveRtmpUrl = await this.resolveReachableRtmpUrl(
+        streamId,
+        rtmpCheck.normalized,
+        secretKey,
+      );
+
+      // Re-check single worker invariant right after async network probe
+      if (this.workers.has(streamId) || this.isShuttingDown) {
+        throw Object.assign(new Error('This stream already has an active broadcast worker.'), {
+          statusCode: 409,
+        });
+      }
+
+      const now = new Date().toISOString();
+      const sessionId = `sess_${crypto.randomUUID().slice(0, 10)}`;
+
+      const savedPos = stream.playbackPositionSec ?? 0;
+      const startOffsetSec =
+        video.durationSec > 0
+          ? stream.loop
+            ? savedPos % video.durationSec
+            : Math.min(Math.max(0, video.durationSec - 0.5), savedPos)
+          : 0;
+      const baseTimelineOffsetSec = stream.mediaTimelineSec ?? 0;
+
+      store.setTelemetry(streamId, null);
+      store.updateStream(streamId, {
+        status: 'CONNECTING',
+        desiredState: 'running',
+        startedAt: now,
+        lastLiveAt: null,
+        lastError: null,
+        reconnectCount: 0,
+        pid: null,
+      });
+
+      store.addHistorySession({
+        id: sessionId,
+        streamId: stream.id,
+        streamTitle: stream.title,
+        videoId: video.id,
+        videoName: video.originalName,
+        rtmpUrl: effectiveRtmpUrl,
+        quality: stream.quality,
+        loop: stream.loop,
+        startedAt: now,
+        endedAt: null,
+        durationSec: 0,
+        reconnects: 0,
+        finalStatus: 'CONNECTING',
+        stopReason: 'Connecting to ingest server',
+      });
+
+      const gate = new MpegTsKeyframeGate({
+        onDiscontinuity: (msg) => {
+          this.appendLog(streamId, 'warn', msg);
+        },
+      });
+
+      const worker: ActiveWorker = {
+        streamId,
+        sessionId,
+        video,
+        videoPath,
+        rtmpBaseUrl: effectiveRtmpUrl,
+        secretKey,
+        destinationFingerprint: computeDestinationFingerprint(effectiveRtmpUrl, secretKey),
+
+        producerProcess: null,
+        publisherProcess: null,
+        publisherSpawning: false,
+        gate,
+
+        startOffsetSec,
+        baseTimelineOffsetSec,
+        currentPlaybackPositionSec: startOffsetSec,
+        currentMediaTimelineSec: baseTimelineOffsetSec,
+        loopCount: video.durationSec > 0 ? Math.floor(startOffsetSec / video.durationSec) + 1 : 1,
+
+        producerStderrBuffer: '',
+        producerLastErrorLine: null,
+        producerFrame: 0,
+        producerFps: 0,
+        producerDropped: 0,
+        producerDuped: 0,
+        producerLastAdvanceAtMs: Date.now(),
+        producerCompletedSinglePlay: false,
+
+        publisherStderrBuffer: '',
+        publisherLastErrorLine: null,
+        publisherFrame: 0,
+        publisherSizeKb: 0,
+        publisherBitrateKbps: 0,
+        publisherFps: 0,
+        publisherEncodedTimeSec: 0,
+        publisherSpeed: '0x',
+        publisherLastAdvanceAtMs: Date.now(),
+        publisherConnectedAtMs: Date.now(),
+
+        stopping: false,
+        hasBeenLive: false,
+        tcpConnected: false,
+        reconnectAttempt: 0,
+        producerRestartAttempt: 0,
+        reconnectTimer: null,
+        producerRestartTimer: null,
+        watchdogTimer: null,
+        persistTimer: null,
+      };
+
+      this.workers.set(streamId, worker);
+      this.emitStreamUpdate(streamId);
+      this.emitHistoryUpdate();
+
+      this.startWorkerWatchdogAndPersistence(worker);
+      this.spawnProducer(worker);
+      this.spawnPublisher(worker);
+
+      const updated = store.getStreamById(streamId)!;
+      return store.toPublicStream(updated);
+    } finally {
+      this.startingIds.delete(streamId);
     }
-
-    const effectiveRtmpUrl = await this.resolveReachableRtmpUrl(
-      streamId,
-      rtmpCheck.normalized,
-      secretKey,
-    );
-
-    const now = new Date().toISOString();
-    const sessionId = `sess_${crypto.randomUUID().slice(0, 10)}`;
-
-    store.setTelemetry(streamId, null);
-    store.updateStream(streamId, {
-      status: 'CONNECTING',
-      desiredState: 'running',
-      startedAt: now,
-      lastLiveAt: null,
-      lastError: null,
-      reconnectCount: 0,
-      pid: null,
-    });
-
-    store.addHistorySession({
-      id: sessionId,
-      streamId: stream.id,
-      streamTitle: stream.title,
-      videoId: video.id,
-      videoName: video.originalName,
-      rtmpUrl: effectiveRtmpUrl,
-      quality: stream.quality,
-      loop: stream.loop,
-      startedAt: now,
-      endedAt: null,
-      durationSec: 0,
-      reconnects: 0,
-      finalStatus: 'CONNECTING',
-      stopReason: 'Connecting to ingest server',
-    });
-
-    const worker: ActiveWorker = {
-      streamId,
-      sessionId,
-      process: null,
-      stopping: false,
-      hasBeenLive: false,
-      tcpConnected: false,
-      reconnectAttempt: 0,
-      reconnectTimer: null,
-      watchdogTimer: null,
-      lastActivityAtMs: Date.now(),
-      lastErrorLine: null,
-      secretKey,
-      destinationFingerprint: computeDestinationFingerprint(effectiveRtmpUrl, secretKey),
-      stderrBuffer: '',
-      rtmpBaseUrl: effectiveRtmpUrl,
-    };
-
-    this.workers.set(streamId, worker);
-    this.emitStreamUpdate(streamId);
-    this.emitHistoryUpdate();
-
-    this.spawnFfmpegWorker(worker, effectiveRtmpUrl, video, videoPath);
-
-    const updated = store.getStreamById(streamId)!;
-    return store.toPublicStream(updated);
   }
 
-  private clearWatchdog(worker: ActiveWorker): void {
+  private clearWorkerTimers(worker: ActiveWorker): void {
     if (worker.watchdogTimer) {
       clearInterval(worker.watchdogTimer);
       worker.watchdogTimer = null;
     }
+    if (worker.persistTimer) {
+      clearInterval(worker.persistTimer);
+      worker.persistTimer = null;
+    }
+    if (worker.reconnectTimer) {
+      clearTimeout(worker.reconnectTimer);
+      worker.reconnectTimer = null;
+    }
+    if (worker.producerRestartTimer) {
+      clearTimeout(worker.producerRestartTimer);
+      worker.producerRestartTimer = null;
+    }
   }
 
-  private spawnFfmpegWorker(
-    worker: ActiveWorker,
-    rtmpBaseUrl: string,
-    video: VideoAsset,
-    videoPath: string,
-  ): void {
+  private startWorkerWatchdogAndPersistence(worker: ActiveWorker): void {
+    worker.persistTimer = setInterval(() => {
+      if (worker.stopping || this.isShuttingDown) return;
+      store.updateStreamPlaybackState(
+        worker.streamId,
+        worker.currentPlaybackPositionSec,
+        worker.currentMediaTimelineSec,
+        true,
+      );
+    }, POSITION_PERSIST_INTERVAL_MS);
+    worker.persistTimer.unref();
+
+    worker.watchdogTimer = setInterval(() => {
+      if (worker.stopping || this.isShuttingDown) return;
+      const now = Date.now();
+
+      // 1. Check Producer freeze (decoder/encoder stopped advancing)
+      if (worker.producerProcess && !worker.producerProcess.killed) {
+        const producerIdleMs = now - worker.producerLastAdvanceAtMs;
+        if (producerIdleMs > PRODUCER_FREEZE_TIMEOUT_MS) {
+          const msg = `Media playout producer froze for ${Math.round(producerIdleMs / 1000)}s without frame advancement.`;
+          worker.producerLastErrorLine = msg;
+          this.appendLog(
+            worker.streamId,
+            'warn',
+            `${msg} Relaunching playout engine at ${worker.currentPlaybackPositionSec.toFixed(1)}s...`,
+          );
+          const stalledProd = worker.producerProcess;
+          if (stalledProd && !stalledProd.killed) {
+            stalledProd.kill('SIGTERM');
+            setTimeout(() => {
+              if (!stalledProd.killed && stalledProd.exitCode === null) stalledProd.kill('SIGKILL');
+            }, 2000);
+          }
+        }
+      }
+
+      // 2. Check Publisher RTMP stall / freeze (ONLY kills Stage 2 Output; Producer stays alive!)
+      if (worker.publisherProcess && !worker.publisherProcess.killed) {
+        const pubIdleMs = now - worker.publisherLastAdvanceAtMs;
+        const limitMs = worker.hasBeenLive
+          ? PUBLISHER_STALL_TIMEOUT_MS
+          : PUBLISHER_HANDSHAKE_TIMEOUT_MS;
+        if (pubIdleMs > limitMs) {
+          const msg = `RTMP output stalled for ${Math.round(pubIdleMs / 1000)}s without output progress.`;
+          worker.publisherLastErrorLine = msg;
+          this.appendLog(
+            worker.streamId,
+            'warn',
+            `${msg} Reconnecting RTMP output while keeping video playout continuous...`,
+          );
+          worker.gate.detachSink();
+          const stalledPub = worker.publisherProcess;
+          if (stalledPub && !stalledPub.killed) {
+            stalledPub.kill('SIGTERM');
+            setTimeout(() => {
+              if (!stalledPub.killed && stalledPub.exitCode === null) stalledPub.kill('SIGKILL');
+            }, 2000);
+          }
+        }
+      }
+    }, WATCHDOG_INTERVAL_MS);
+    worker.watchdogTimer.unref();
+  }
+
+  private spawnProducer(worker: ActiveWorker): void {
     const stream = store.getStreamById(worker.streamId);
     if (!stream || worker.stopping || this.isShuttingDown) return;
+    if (worker.producerProcess) return;
 
-    this.clearWatchdog(worker);
+    worker.gate.resetForNewProducer();
+    const { args, width, height, fitMode } = buildProducerArgs(
+      stream,
+      worker.video,
+      worker.videoPath,
+      worker.startOffsetSec,
+    );
 
-    const rtmpDestination = `${rtmpBaseUrl}/${worker.secretKey}`;
-    const { args, width, height, fitMode } = buildFfmpegArgs(stream, video, videoPath, rtmpDestination);
+    const seekNote =
+      worker.startOffsetSec > 0.25
+        ? ` · Resuming at ${worker.startOffsetSec.toFixed(1)}s`
+        : '';
 
     this.appendLog(
       worker.streamId,
       'info',
-      `Starting Vertical 9:16 FFmpeg broadcast (${width}x${height} Portrait · Fit: ${fitMode.toUpperCase()} · ${stream.fps} FPS · ${
+      `Starting continuous Vertical 9:16 playout (${width}x${height} · Fit: ${fitMode.toUpperCase()} · ${stream.fps} FPS · ${
         stream.loop ? 'Infinite Loop' : 'Play Once'
-      }) -> ${rtmpBaseUrl}/***MASKED_KEY***`,
+      }${seekNote})`,
     );
 
     const proc = spawn('ffmpeg', args, {
@@ -613,71 +958,272 @@ class StreamManager extends EventEmitter {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    worker.process = proc;
-    worker.lastErrorLine = null;
-    worker.tcpConnected = false;
-    worker.stderrBuffer = '';
-    worker.lastActivityAtMs = Date.now();
+    worker.producerProcess = proc;
+    worker.producerStderrBuffer = '';
+    worker.producerLastErrorLine = null;
+    worker.producerFrame = 0;
+    worker.producerDropped = 0;
+    worker.producerDuped = 0;
+    worker.producerCompletedSinglePlay = false;
+    worker.producerLastAdvanceAtMs = Date.now();
 
-    worker.watchdogTimer = setInterval(() => {
-      if (worker.stopping || this.isShuttingDown || worker.process !== proc) return;
-      const idleMs = Date.now() - worker.lastActivityAtMs;
-      if (idleMs > STREAM_STALL_TIMEOUT_MS) {
-        const stallMsg = `Ingest connection stalled for ${Math.round(idleMs / 1000)}s without frame progress.`;
-        worker.lastErrorLine = stallMsg;
-        this.appendLog(worker.streamId, 'warn', `${stallMsg} Resetting FFmpeg worker...`);
-        this.clearWatchdog(worker);
-        if (!proc.killed) {
-          proc.kill('SIGTERM');
-          setTimeout(() => {
-            if (!proc.killed) proc.kill('SIGKILL');
-          }, 2500);
-        }
-      }
-    }, 10_000);
-
-    store.updateStream(worker.streamId, {
-      pid: proc.pid ?? null,
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      if (worker.producerProcess !== proc || worker.stopping) return;
+      worker.gate.pushChunk(chunk);
+      this.updateContinuousClock(worker);
     });
-    this.emitStreamUpdate(worker.streamId);
 
     proc.stderr?.on('data', (chunk: Buffer) => {
-      this.handleStderrChunk(worker, chunk.toString('utf8'));
+      if (worker.producerProcess !== proc) return;
+      this.handleProducerStderr(worker, chunk.toString('utf8'));
     });
 
     proc.on('error', (err) => {
-      const msg = `FFmpeg process spawn error: ${err.message}`;
-      worker.lastErrorLine = msg;
+      if (worker.producerProcess !== proc) return;
+      const msg = `Playout FFmpeg spawn error: ${err.message}`;
+      worker.producerLastErrorLine = msg;
       this.appendLog(worker.streamId, 'error', msg);
     });
 
     proc.on('close', (code, signal) => {
-      this.clearWatchdog(worker);
-      this.handleProcessExit(worker, code, signal, rtmpBaseUrl, video, videoPath);
+      if (worker.producerProcess !== proc) return;
+      this.handleProducerExit(worker, code, signal);
     });
   }
 
-  private handleStderrChunk(worker: ActiveWorker, text: string): void {
-    worker.stderrBuffer += text;
-    const lines = worker.stderrBuffer.split(/[\r\n]+/);
-    worker.stderrBuffer = lines.pop() ?? '';
+  private handleProducerStderr(worker: ActiveWorker, text: string): void {
+    worker.producerStderrBuffer += text;
+    const lines = worker.producerStderrBuffer.split(/[\r\n]+/);
+    worker.producerStderrBuffer = lines.pop() ?? '';
 
     for (const rawLine of lines) {
       const sanitized = sanitizeLogText(rawLine.trim(), [worker.secretKey]);
       if (!sanitized) continue;
 
-      const telemetry = parseFfmpegProgress(sanitized);
-      if (telemetry) {
-        worker.lastActivityAtMs = Date.now();
-        store.setTelemetry(worker.streamId, telemetry);
-        this.emit('stream:telemetry', { streamId: worker.streamId, telemetry });
+      const prog = parseFfmpegProgress(sanitized);
+      if (prog) {
+        if (prog.frame > worker.producerFrame || prog.encodedTimeSec > 0) {
+          if (prog.frame > worker.producerFrame) {
+            worker.producerLastAdvanceAtMs = Date.now();
+          }
+          worker.producerFrame = prog.frame;
+          worker.producerFps = prog.fps;
+          worker.producerDropped = prog.drop;
+          worker.producerDuped = prog.dup;
+          this.updateContinuousClock(worker, prog.encodedTimeSec);
+          if (!worker.publisherProcess) {
+            this.emitCompositeTelemetry(worker);
+          }
+        }
+        continue;
+      }
+
+      const lower = sanitized.toLowerCase();
+      if (
+        lower.includes('error') ||
+        lower.includes('invalid') ||
+        lower.includes('no such file') ||
+        lower.includes('could not')
+      ) {
+        worker.producerLastErrorLine = sanitized;
+        this.appendLog(worker.streamId, 'error', `[Playout] ${sanitized}`);
+      } else if (lower.includes('warning') && !lower.includes('non-monotonous')) {
+        this.appendLog(worker.streamId, 'warn', `[Playout] ${sanitized}`);
+      }
+    }
+  }
+
+  private handleProducerExit(
+    worker: ActiveWorker,
+    code: number | null,
+    signal: NodeJS.Signals | null,
+  ): void {
+    worker.producerProcess = null;
+    if (this.isShuttingDown || worker.stopping) return;
+
+    const stream = store.getStreamById(worker.streamId);
+    if (!stream) return;
+
+    if (!stream.loop && code === 0) {
+      worker.producerCompletedSinglePlay = true;
+      store.updateStreamPlaybackState(
+        worker.streamId,
+        worker.video.durationSec || worker.currentPlaybackPositionSec,
+        worker.currentMediaTimelineSec,
+        true,
+      );
+      this.appendLog(worker.streamId, 'info', 'Single-play media reached end of file. Flushing output...');
+      if (worker.publisherProcess?.stdin && !worker.publisherProcess.stdin.destroyed) {
+        worker.publisherProcess.stdin.end();
+      } else {
+        void this.finalizeWorkerStopped(worker, 'COMPLETED', 'Single-play video finished');
+      }
+      return;
+    }
+
+    // Unexpected producer exit: preserve current playback position & timeline!
+    worker.startOffsetSec = worker.currentPlaybackPositionSec;
+    worker.baseTimelineOffsetSec = worker.currentMediaTimelineSec;
+    store.updateStreamPlaybackState(
+      worker.streamId,
+      worker.startOffsetSec,
+      worker.baseTimelineOffsetSec,
+      true,
+    );
+
+    const errText =
+      worker.producerLastErrorLine ||
+      `Media playout exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'none'}).`;
+
+    worker.producerRestartAttempt += 1;
+    if (worker.producerRestartAttempt > 10 && !worker.hasBeenLive) {
+      void this.finalizeWorkerError(worker, errText);
+      return;
+    }
+
+    const delayMs = Math.min(8000, 1000 * worker.producerRestartAttempt);
+    this.appendLog(
+      worker.streamId,
+      'warn',
+      `${errText} Restarting playout engine seamlessly at ${worker.startOffsetSec.toFixed(1)}s in ${Math.round(delayMs / 1000)}s...`,
+    );
+
+    worker.producerRestartTimer = setTimeout(() => {
+      worker.producerRestartTimer = null;
+      if (!worker.stopping && !this.isShuttingDown) {
+        this.spawnProducer(worker);
+      }
+    }, delayMs);
+  }
+
+  private spawnPublisher(worker: ActiveWorker): void {
+    const stream = store.getStreamById(worker.streamId);
+    if (!stream || worker.stopping || this.isShuttingDown) return;
+    if (worker.publisherProcess || worker.publisherSpawning) return;
+
+    worker.publisherSpawning = true;
+    try {
+      const gateStats = worker.gate.getStats();
+      const timelineOffsetSec = worker.baseTimelineOffsetSec + gateStats.wrapOffsetSec;
+      const rtmpDestination = `${worker.rtmpBaseUrl}/${worker.secretKey}`;
+      const args = buildPublisherArgs(timelineOffsetSec, rtmpDestination);
+
+      this.appendLog(
+        worker.streamId,
+        'info',
+        `Connecting RTMP output -> ${worker.rtmpBaseUrl}/***MASKED_KEY*** (timeline ${worker.currentMediaTimelineSec.toFixed(1)}s, media pos ${worker.currentPlaybackPositionSec.toFixed(1)}s)`,
+      );
+
+      const proc = spawn('ffmpeg', args, {
+        shell: false,
+        stdio: ['pipe', 'ignore', 'pipe'],
+      });
+
+      worker.publisherProcess = proc;
+      worker.publisherStderrBuffer = '';
+      worker.publisherLastErrorLine = null;
+      worker.publisherFrame = 0;
+      worker.publisherSizeKb = 0;
+      worker.publisherBitrateKbps = 0;
+      worker.publisherFps = 0;
+      worker.publisherEncodedTimeSec = 0;
+      worker.publisherSpeed = '0x';
+      worker.tcpConnected = false;
+      worker.publisherLastAdvanceAtMs = Date.now();
+      worker.publisherConnectedAtMs = Date.now();
+
+      store.updateStream(worker.streamId, {
+        pid: proc.pid ?? worker.producerProcess?.pid ?? null,
+      });
+      this.emitStreamUpdate(worker.streamId);
+
+      // Ignore transient EPIPE on stdin write when RTMP socket closes mid-write
+      proc.stdin?.on('error', () => {});
+
+      if (proc.stdin) {
+        worker.gate.attachSink({
+          writable: proc.stdin,
+          onAttachedKeyframe: ({ unwrappedTimelineSec }) => {
+            if (worker.publisherProcess !== proc || worker.stopping) return;
+            worker.publisherLastAdvanceAtMs = Date.now();
+            this.appendLog(
+              worker.streamId,
+              'info',
+              `Output attached cleanly at live keyframe (media pos ${worker.currentPlaybackPositionSec.toFixed(1)}s · timeline ${(worker.baseTimelineOffsetSec + unwrappedTimelineSec).toFixed(1)}s).`,
+            );
+          },
+          onBackpressureStall: (bufferedBytes) => {
+            if (worker.publisherProcess !== proc || worker.stopping) return;
+            const mb = (bufferedBytes / (1024 * 1024)).toFixed(1);
+            worker.publisherLastErrorLine = `RTMP output socket blocked (${mb} MB backpressure).`;
+            this.appendLog(
+              worker.streamId,
+              'warn',
+              `Detected RTMP ingest socket backpressure (${mb} MB queued). Resetting output publisher without interrupting video playout...`,
+            );
+            worker.gate.detachSink();
+            if (!proc.killed) {
+              proc.kill('SIGTERM');
+              setTimeout(() => {
+                if (!proc.killed && proc.exitCode === null) proc.kill('SIGKILL');
+              }, 2000);
+            }
+          },
+        });
+      }
+
+      proc.stderr?.on('data', (chunk: Buffer) => {
+        if (worker.publisherProcess !== proc) return;
+        this.handlePublisherStderr(worker, chunk.toString('utf8'));
+      });
+
+      proc.on('error', (err) => {
+        if (worker.publisherProcess !== proc) return;
+        const msg = `Publisher FFmpeg spawn error: ${err.message}`;
+        worker.publisherLastErrorLine = msg;
+        this.appendLog(worker.streamId, 'error', msg);
+      });
+
+      proc.on('close', (code, signal) => {
+        if (worker.publisherProcess !== proc) return;
+        worker.gate.detachSink();
+        this.handlePublisherExit(worker, code, signal);
+      });
+    } finally {
+      worker.publisherSpawning = false;
+    }
+  }
+
+  private handlePublisherStderr(worker: ActiveWorker, text: string): void {
+    worker.publisherStderrBuffer += text;
+    const lines = worker.publisherStderrBuffer.split(/[\r\n]+/);
+    worker.publisherStderrBuffer = lines.pop() ?? '';
+
+    for (const rawLine of lines) {
+      const sanitized = sanitizeLogText(rawLine.trim(), [worker.secretKey]);
+      if (!sanitized) continue;
+
+      const prog = parseFfmpegProgress(sanitized);
+      if (prog) {
+        if (prog.frame > worker.publisherFrame || prog.sizeKb > worker.publisherSizeKb) {
+          worker.publisherLastAdvanceAtMs = Date.now();
+        }
+        worker.publisherFrame = prog.frame;
+        worker.publisherFps = prog.fps;
+        worker.publisherSizeKb = prog.sizeKb;
+        worker.publisherBitrateKbps = prog.bitrateKbps;
+        worker.publisherEncodedTimeSec = prog.encodedTimeSec;
+        worker.publisherSpeed = prog.speed;
+
+        this.updateContinuousClock(worker);
+        this.emitCompositeTelemetry(worker);
 
         const currentStream = store.getStreamById(worker.streamId);
         if (
           currentStream &&
           currentStream.status !== 'LIVE' &&
           !worker.stopping &&
-          (telemetry.frame > 0 || telemetry.encodedTimeSec >= 0.3)
+          (prog.frame > 0 || prog.sizeKb > 32)
         ) {
           worker.hasBeenLive = true;
           worker.reconnectAttempt = 0;
@@ -694,7 +1240,7 @@ class StreamManager extends EventEmitter {
           this.appendLog(
             worker.streamId,
             'info',
-            `RTMP stream confirmed LIVE (${telemetry.bitrateKbps} kbps @ ${telemetry.fps} fps).`,
+            `RTMP stream confirmed LIVE (${prog.bitrateKbps} kbps @ ${prog.fps} fps · media pos ${worker.currentPlaybackPositionSec.toFixed(1)}s).`,
           );
           this.emitStreamUpdate(worker.streamId);
           this.emitHistoryUpdate();
@@ -705,7 +1251,7 @@ class StreamManager extends EventEmitter {
       const lower = sanitized.toLowerCase();
       if (lower.includes('successfully connected to')) {
         worker.tcpConnected = true;
-        worker.lastActivityAtMs = Date.now();
+        worker.publisherLastAdvanceAtMs = Date.now();
         this.appendLog(worker.streamId, 'info', sanitized);
       } else if (
         lower.includes('error') ||
@@ -724,12 +1270,9 @@ class StreamManager extends EventEmitter {
         lower.includes('no such file') ||
         lower.includes('netstream')
       ) {
-        worker.lastErrorLine = sanitized;
+        worker.publisherLastErrorLine = sanitized;
         this.appendLog(worker.streamId, 'error', sanitized);
-      } else if (
-        lower.includes('warning') ||
-        lower.includes('deprecated')
-      ) {
+      } else if (lower.includes('warning') || lower.includes('deprecated')) {
         if (!lower.includes('non-monotonous')) {
           this.appendLog(worker.streamId, 'warn', sanitized);
         }
@@ -739,22 +1282,18 @@ class StreamManager extends EventEmitter {
         lower.startsWith('stream #0:') ||
         lower.includes('starting connection attempt')
       ) {
-        worker.lastActivityAtMs = Date.now();
+        worker.publisherLastAdvanceAtMs = Date.now();
         this.appendLog(worker.streamId, 'info', sanitized);
       }
     }
   }
 
-  private handleProcessExit(
+  private handlePublisherExit(
     worker: ActiveWorker,
     code: number | null,
     signal: NodeJS.Signals | null,
-    rtmpBaseUrl: string,
-    video: VideoAsset,
-    videoPath: string,
   ): void {
-    worker.process = null;
-    store.setTelemetry(worker.streamId, null);
+    worker.publisherProcess = null;
 
     if (this.isShuttingDown) {
       return;
@@ -766,55 +1305,27 @@ class StreamManager extends EventEmitter {
       return;
     }
 
-    const now = new Date().toISOString();
-    const durationSec = stream.startedAt
-      ? Math.max(0, Math.round((Date.parse(now) - Date.parse(stream.startedAt)) / 1000))
-      : 0;
-
     if (worker.stopping) {
-      this.workers.delete(worker.streamId);
-      store.updateStream(worker.streamId, {
-        status: 'OFFLINE',
-        desiredState: 'stopped',
-        pid: null,
-      });
-      store.updateHistorySession(worker.sessionId, {
-        endedAt: now,
-        durationSec,
-        reconnects: stream.reconnectCount,
-        finalStatus: 'STOPPED',
-        stopReason: 'Stopped by operator',
-      });
-      this.appendLog(worker.streamId, 'info', 'Broadcast stopped cleanly.');
-      this.emitStreamUpdate(worker.streamId);
-      this.emitHistoryUpdate();
       return;
     }
 
-    if (!stream.loop && code === 0 && worker.hasBeenLive) {
-      this.workers.delete(worker.streamId);
-      store.updateStream(worker.streamId, {
-        status: 'OFFLINE',
-        desiredState: 'stopped',
-        pid: null,
-      });
-      store.updateHistorySession(worker.sessionId, {
-        endedAt: now,
-        durationSec,
-        reconnects: stream.reconnectCount,
-        finalStatus: 'COMPLETED',
-        stopReason: 'Single-play video finished',
-      });
-      this.appendLog(worker.streamId, 'info', 'Video playback completed and stream ended.');
-      this.emitStreamUpdate(worker.streamId);
-      this.emitHistoryUpdate();
+    if (worker.producerCompletedSinglePlay && !stream.loop && code === 0) {
+      void this.finalizeWorkerStopped(worker, 'COMPLETED', 'Single-play video finished');
       return;
     }
+
+    // Persist exact current position immediately on output interruption
+    store.updateStreamPlaybackState(
+      worker.streamId,
+      worker.currentPlaybackPositionSec,
+      worker.currentMediaTimelineSec,
+      true,
+    );
 
     const rawError =
-      worker.lastErrorLine ||
-      `FFmpeg exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'none'}).`;
-    const friendlyError = formatFriendlyError(rawError, worker.tcpConnected, rtmpBaseUrl);
+      worker.publisherLastErrorLine ||
+      `RTMP output connection exited (code=${code ?? 'null'}, signal=${signal ?? 'none'}).`;
+    const friendlyError = formatFriendlyError(rawError, worker.tcpConnected, worker.rtmpBaseUrl);
 
     const settings = store.getSettings();
     const immediateReject =
@@ -827,18 +1338,18 @@ class StreamManager extends EventEmitter {
 
     if (canRetry) {
       worker.reconnectAttempt += 1;
-      const effectiveBaseSec = worker.hasBeenLive
-        ? Math.max(6, settings.reconnectBaseDelaySec)
+      const baseSec = worker.hasBeenLive
+        ? Math.max(2, Math.min(4, settings.reconnectBaseDelaySec))
         : settings.reconnectBaseDelaySec;
       const delaySec = Math.min(
-        30,
-        effectiveBaseSec * Math.pow(2, Math.min(worker.reconnectAttempt - 1, 3)),
+        20,
+        baseSec * Math.pow(2, Math.min(worker.reconnectAttempt - 1, 3)),
       );
       const nextReconnectCount = stream.reconnectCount + 1;
 
       store.updateStream(worker.streamId, {
         status: 'RECONNECTING',
-        pid: null,
+        pid: worker.producerProcess?.pid ?? null,
         reconnectCount: nextReconnectCount,
         lastError: friendlyError,
       });
@@ -849,21 +1360,154 @@ class StreamManager extends EventEmitter {
       this.appendLog(
         worker.streamId,
         'warn',
-        `Connection interrupted (${friendlyError}). Reconnecting in ${delaySec}s (attempt #${worker.reconnectAttempt})...`,
+        `RTMP connection interrupted (${friendlyError}). Video playout continuing continuously; reconnecting output in ${delaySec}s (attempt #${worker.reconnectAttempt})...`,
       );
       this.emitStreamUpdate(worker.streamId);
+      this.emitCompositeTelemetry(worker);
       this.emitHistoryUpdate();
 
-      worker.reconnectTimer = setTimeout(() => {
-        worker.reconnectTimer = null;
-        if (!worker.stopping && !this.isShuttingDown) {
-          this.spawnFfmpegWorker(worker, rtmpBaseUrl, video, videoPath);
-        }
-      }, delaySec * 1000);
+      this.schedulePublisherReconnect(worker, delaySec * 1000);
       return;
     }
 
+    void this.finalizeWorkerError(worker, friendlyError);
+  }
+
+  private schedulePublisherReconnect(worker: ActiveWorker, delayMs: number): void {
+    if (worker.reconnectTimer) {
+      clearTimeout(worker.reconnectTimer);
+    }
+    worker.reconnectTimer = setTimeout(() => {
+      worker.reconnectTimer = null;
+      void this.attemptPublisherReconnect(worker);
+    }, delayMs);
+  }
+
+  private async attemptPublisherReconnect(worker: ActiveWorker): Promise<void> {
+    if (worker.stopping || this.isShuttingDown || worker.publisherProcess || worker.publisherSpawning) {
+      return;
+    }
+
+    const stream = store.getStreamById(worker.streamId);
+    if (!stream || stream.desiredState !== 'running') {
+      return;
+    }
+
+    try {
+      const parsed = new URL(worker.rtmpBaseUrl);
+      const port = parsed.port ? Number(parsed.port) : parsed.protocol === 'rtmps:' ? 443 : 1935;
+      const reachable = await probeTcpReachable(parsed.hostname, port, 2500);
+      if (!reachable) {
+        if (worker.stopping || this.isShuttingDown) return;
+        const settings = store.getSettings();
+        const maxAttempts = worker.hasBeenLive
+          ? settings.maxReconnectAttempts
+          : MAX_PRE_LIVE_RETRIES;
+        if (maxAttempts !== 0 && worker.reconnectAttempt >= maxAttempts) {
+          await this.finalizeWorkerError(
+            worker,
+            `Network unreachable to ${parsed.hostname}:${port} after ${worker.reconnectAttempt} attempts.`,
+          );
+          return;
+        }
+        worker.reconnectAttempt += 1;
+        const retrySec = Math.min(20, 3 * Math.min(worker.reconnectAttempt, 5));
+        this.appendLog(
+          worker.streamId,
+          'warn',
+          `Ingest ${parsed.hostname}:${port} unreachable (temporary network outage). Playout clock advancing at ${worker.currentPlaybackPositionSec.toFixed(1)}s; retrying in ${retrySec}s...`,
+        );
+        this.schedulePublisherReconnect(worker, retrySec * 1000);
+        return;
+      }
+    } catch {
+      // proceed to spawn check
+    }
+
+    if (worker.stopping || this.isShuttingDown) return;
+
+    // Ensure producer is running; if producer died silently, bring it up at saved offset first
+    if (!worker.producerProcess && !worker.producerRestartTimer) {
+      worker.startOffsetSec = worker.currentPlaybackPositionSec;
+      worker.baseTimelineOffsetSec = worker.currentMediaTimelineSec;
+      this.spawnProducer(worker);
+    }
+
+    this.spawnPublisher(worker);
+  }
+
+  private async finalizeWorkerStopped(
+    worker: ActiveWorker,
+    finalStatus: 'STOPPED' | 'COMPLETED',
+    stopReason: string,
+  ): Promise<void> {
+    worker.stopping = true;
+    worker.gate.detachSink();
+    this.clearWorkerTimers(worker);
+
+    await Promise.all([
+      killProcessGracefully(worker.publisherProcess, 2500),
+      killProcessGracefully(worker.producerProcess, 2500),
+    ]);
+    worker.publisherProcess = null;
+    worker.producerProcess = null;
+
     this.workers.delete(worker.streamId);
+    store.setTelemetry(worker.streamId, null);
+
+    const stream = store.getStreamById(worker.streamId);
+    const now = new Date().toISOString();
+    const durationSec = stream?.startedAt
+      ? Math.max(0, Math.round((Date.parse(now) - Date.parse(stream.startedAt)) / 1000))
+      : 0;
+
+    store.updateStream(worker.streamId, {
+      status: 'OFFLINE',
+      desiredState: 'stopped',
+      pid: null,
+      playbackPositionSec: 0,
+      mediaTimelineSec: 0,
+    });
+    store.updateHistorySession(worker.sessionId, {
+      endedAt: now,
+      durationSec,
+      reconnects: stream?.reconnectCount ?? 0,
+      finalStatus,
+      stopReason,
+    });
+
+    this.appendLog(
+      worker.streamId,
+      'info',
+      finalStatus === 'COMPLETED'
+        ? 'Video playback completed and stream ended cleanly.'
+        : 'Broadcast stopped cleanly.',
+    );
+    this.emitStreamUpdate(worker.streamId);
+    this.emitHistoryUpdate();
+  }
+
+  private async finalizeWorkerError(worker: ActiveWorker, friendlyError: string): Promise<void> {
+    worker.stopping = true;
+    worker.gate.detachSink();
+    this.clearWorkerTimers(worker);
+
+    await Promise.all([
+      killProcessGracefully(worker.publisherProcess, 2500),
+      killProcessGracefully(worker.producerProcess, 2500),
+    ]);
+    worker.publisherProcess = null;
+    worker.producerProcess = null;
+
+    this.workers.delete(worker.streamId);
+    store.setTelemetry(worker.streamId, null);
+
+    const stream = store.getStreamById(worker.streamId);
+    const now = new Date().toISOString();
+    const durationSec = stream?.startedAt
+      ? Math.max(0, Math.round((Date.parse(now) - Date.parse(stream.startedAt)) / 1000))
+      : 0;
+
     store.updateStream(worker.streamId, {
       status: 'ERROR',
       desiredState: 'stopped',
@@ -873,10 +1517,11 @@ class StreamManager extends EventEmitter {
     store.updateHistorySession(worker.sessionId, {
       endedAt: now,
       durationSec,
-      reconnects: stream.reconnectCount,
+      reconnects: stream?.reconnectCount ?? 0,
       finalStatus: 'ERROR',
       stopReason: friendlyError.slice(0, 180),
     });
+
     this.appendLog(worker.streamId, 'error', `Broadcast halted: ${friendlyError}`);
     this.emitStreamUpdate(worker.streamId);
     this.emitHistoryUpdate();
@@ -895,66 +1540,29 @@ class StreamManager extends EventEmitter {
         status: 'OFFLINE',
         desiredState: 'stopped',
         pid: null,
+        playbackPositionSec: 0,
+        mediaTimelineSec: 0,
       })!;
       this.emitStreamUpdate(streamId);
       return store.toPublicStream(updated);
     }
 
-    worker.stopping = true;
-    this.clearWatchdog(worker);
-    if (worker.reconnectTimer) {
-      clearTimeout(worker.reconnectTimer);
-      worker.reconnectTimer = null;
-    }
-
-    const proc = worker.process;
-    if (proc && !proc.killed) {
-      this.appendLog(streamId, 'info', 'Stopping FFmpeg broadcast process...');
-      await new Promise<void>((resolve) => {
-        const forceKillTimer = setTimeout(() => {
-          if (!proc.killed) {
-            proc.kill('SIGKILL');
-          }
-        }, 3500);
-
-        proc.once('close', () => {
-          clearTimeout(forceKillTimer);
-          resolve();
-        });
-
-        proc.kill('SIGTERM');
-      });
-    } else {
-      const now = new Date().toISOString();
-      const durationSec = stream.startedAt
-        ? Math.max(0, Math.round((Date.parse(now) - Date.parse(stream.startedAt)) / 1000))
-        : 0;
-      this.workers.delete(streamId);
-      store.setTelemetry(streamId, null);
-      store.updateStream(streamId, {
-        status: 'OFFLINE',
-        desiredState: 'stopped',
-        pid: null,
-      });
-      store.updateHistorySession(worker.sessionId, {
-        endedAt: now,
-        durationSec,
-        reconnects: stream.reconnectCount,
-        finalStatus: 'STOPPED',
-        stopReason: 'Stopped by operator',
-      });
-      this.appendLog(streamId, 'info', 'Reconnection cancelled and broadcast stopped.');
-      this.emitStreamUpdate(streamId);
-      this.emitHistoryUpdate();
-    }
+    this.appendLog(streamId, 'info', 'Stopping broadcast playout & RTMP output...');
+    await this.finalizeWorkerStopped(worker, 'STOPPED', 'Stopped by operator');
 
     const updated = store.getStreamById(streamId)!;
     return store.toPublicStream(updated);
   }
 
   public async restartStream(streamId: string): Promise<StreamConfigPublic> {
-    if (this.workers.has(streamId)) {
+    const worker = this.workers.get(streamId);
+    const resumePos = worker ? worker.currentPlaybackPositionSec : 0;
+    const resumeTimeline = worker ? worker.currentMediaTimelineSec : 0;
+
+    if (worker) {
       await this.stopStream(streamId);
+      // Preserve position across explicit restart if same channel
+      store.updateStreamPlaybackState(streamId, resumePos, resumeTimeline, true);
     }
     return this.startStream(streamId);
   }
@@ -966,13 +1574,20 @@ class StreamManager extends EventEmitter {
       this.supervisorTimer = null;
     }
     for (const worker of this.workers.values()) {
-      this.clearWatchdog(worker);
-      if (worker.reconnectTimer) {
-        clearTimeout(worker.reconnectTimer);
-        worker.reconnectTimer = null;
+      // Save latest playback position synchronously before container stops so recovery resumes seamlessly
+      store.updateStreamPlaybackState(
+        worker.streamId,
+        worker.currentPlaybackPositionSec,
+        worker.currentMediaTimelineSec,
+        true,
+      );
+      worker.gate.detachSink();
+      this.clearWorkerTimers(worker);
+      if (worker.publisherProcess && !worker.publisherProcess.killed) {
+        worker.publisherProcess.kill('SIGTERM');
       }
-      if (worker.process && !worker.process.killed) {
-        worker.process.kill('SIGTERM');
+      if (worker.producerProcess && !worker.producerProcess.killed) {
+        worker.producerProcess.kill('SIGTERM');
       }
     }
   }

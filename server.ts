@@ -1115,6 +1115,8 @@ async function startServer(): Promise<void> {
       lastLiveAt: null,
       reconnectCount: 0,
       pid: null,
+      playbackPositionSec: 0,
+      mediaTimelineSec: 0,
     });
 
     const pub = store.toPublicStream(record);
@@ -1173,6 +1175,10 @@ async function startServer(): Promise<void> {
 
     if (body.videoId === null) {
       patch.videoId = null;
+      if (existing.videoId !== null) {
+        patch.playbackPositionSec = 0;
+        patch.mediaTimelineSec = 0;
+      }
     } else if (typeof body.videoId === 'string' && body.videoId.trim()) {
       const video = store.getVideoById(body.videoId.trim());
       if (!video) {
@@ -1180,6 +1186,10 @@ async function startServer(): Promise<void> {
         return;
       }
       patch.videoId = video.id;
+      if (existing.videoId !== video.id) {
+        patch.playbackPositionSec = 0;
+        patch.mediaTimelineSec = 0;
+      }
     }
 
     if (typeof body.loop === 'boolean') {
