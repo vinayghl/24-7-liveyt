@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { computeDestinationFingerprint, decryptSecret, sanitizeLogText } from './crypto.ts';
@@ -54,6 +55,7 @@ interface ActiveWorker {
   producerDropped: number;
   producerDuped: number;
   producerLastAdvanceAtMs: number;
+  producerStartedAtMs: number;
   producerCompletedSinglePlay: boolean;
 
   // Publisher health metrics
@@ -82,10 +84,11 @@ interface ActiveWorker {
 const MAX_LOGS_PER_STREAM = 180;
 const MAX_PRE_LIVE_RETRIES = 5;
 const WATCHDOG_INTERVAL_MS = 5_000;
-const PUBLISHER_STALL_TIMEOUT_MS = 18_000;
-const PUBLISHER_HANDSHAKE_TIMEOUT_MS = 28_000;
-const PRODUCER_FREEZE_TIMEOUT_MS = 20_000;
-const POSITION_PERSIST_INTERVAL_MS = 5_000;
+const PUBLISHER_STALL_TIMEOUT_MS = 30_000;
+const PUBLISHER_HANDSHAKE_TIMEOUT_MS = 45_000;
+const PRODUCER_FREEZE_TIMEOUT_MS = 35_000;
+const POSITION_PERSIST_INTERVAL_MS = 15_000;
+const MAX_STDERR_BUFFER_CHARS = 16_384;
 
 function parseDurationToSeconds(timeStr: string): number {
   const parts = timeStr.split(':');
@@ -156,11 +159,21 @@ function toYoutubeRtmpsFallback(rtmpUrl: string): string | null {
   }
 }
 
+function isTransientAlreadyPublishingError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('already publishing') ||
+    lower.includes('netstream.publish.alreadypublishing')
+  );
+}
+
 function isUnrecoverableAuthOrConfigError(message: string, tcpConnected: boolean): boolean {
   const lower = message.toLowerCase();
+  if (isTransientAlreadyPublishingError(lower)) {
+    return false;
+  }
   if (
     lower.includes('netstream.publish.badname') ||
-    lower.includes('already publishing') ||
     lower.includes('invalid argument') ||
     lower.includes('no such file') ||
     lower.includes('invalid data found') ||
@@ -198,6 +211,7 @@ function buildProducerArgs(
   video: VideoAsset,
   videoPath: string,
   startOffsetSec: number,
+  concurrentStreamsCount: number,
 ): { args: string[]; width: number; height: number; fitMode: 'blur' | 'crop' | 'stretch' } {
   const args: string[] = ['-hide_banner', '-loglevel', 'verbose', '-fflags', '+genpts', '-re'];
 
@@ -266,13 +280,16 @@ function buildProducerArgs(
     args.push('-vf', vf);
   }
 
+  const cpuCount = Math.max(1, os.cpus().length || 2);
+  const encoderThreads = concurrentStreamsCount >= 2 && cpuCount <= 2 ? 1 : Math.min(2, cpuCount);
+
   args.push(
     '-c:v',
     'libx264',
     '-preset',
     preset,
     '-threads',
-    '0',
+    String(encoderThreads),
     '-r',
     String(stream.fps),
     '-g',
@@ -417,7 +434,7 @@ class StreamManager extends EventEmitter {
           void this.relaunchFromSupervisor(stream.id);
         }
       }
-    }, 30_000);
+    }, 15_000);
     this.supervisorTimer.unref();
   }
 
@@ -433,7 +450,7 @@ class StreamManager extends EventEmitter {
           ? err.statusCode
           : 500;
       const message = err instanceof Error ? err.message : 'Failed to relaunch stream.';
-      const isPermanentConfigError = statusCode === 400 || statusCode === 404 || statusCode === 409;
+      const isPermanentConfigError = statusCode === 400 || statusCode === 404;
       store.updateStream(streamId, {
         status: isPermanentConfigError ? 'ERROR' : 'RECONNECTING',
         desiredState: isPermanentConfigError ? 'stopped' : 'running',
@@ -468,8 +485,13 @@ class StreamManager extends EventEmitter {
     }
 
     const streams = store.getStoredStreams();
+    let resumedCount = 0;
     for (const stream of streams) {
       if (stream.desiredState === 'running') {
+        if (resumedCount > 0) {
+          // Stagger multi-stream recovery slightly so CPU/FFmpeg initialization doesn't spike concurrently
+          await new Promise((resolve) => setTimeout(resolve, 750));
+        }
         const resumePos = Math.round(stream.playbackPositionSec ?? 0);
         this.appendLog(
           stream.id,
@@ -477,6 +499,7 @@ class StreamManager extends EventEmitter {
           `Server recovery detected active 24/7 broadcast configuration. Resuming at ${resumePos}s...`,
         );
         await this.relaunchFromSupervisor(stream.id);
+        resumedCount += 1;
       } else if (stream.status !== 'OFFLINE' && stream.status !== 'ERROR') {
         store.updateStream(stream.id, { status: 'OFFLINE', pid: null });
       }
@@ -804,6 +827,7 @@ class StreamManager extends EventEmitter {
         producerDropped: 0,
         producerDuped: 0,
         producerLastAdvanceAtMs: Date.now(),
+        producerStartedAtMs: Date.now(),
         producerCompletedSinglePlay: false,
 
         publisherStderrBuffer: '',
@@ -932,12 +956,19 @@ class StreamManager extends EventEmitter {
     if (!stream || worker.stopping || this.isShuttingDown) return;
     if (worker.producerProcess) return;
 
+    const concurrentStreamsCount = Math.max(
+      this.workers.size,
+      store.getStoredStreams().filter((s) => s.desiredState === 'running').length,
+      1,
+    );
+
     worker.gate.resetForNewProducer();
     const { args, width, height, fitMode } = buildProducerArgs(
       stream,
       worker.video,
       worker.videoPath,
       worker.startOffsetSec,
+      concurrentStreamsCount,
     );
 
     const seekNote =
@@ -966,6 +997,7 @@ class StreamManager extends EventEmitter {
     worker.producerDuped = 0;
     worker.producerCompletedSinglePlay = false;
     worker.producerLastAdvanceAtMs = Date.now();
+    worker.producerStartedAtMs = Date.now();
 
     proc.stdout?.on('data', (chunk: Buffer) => {
       if (worker.producerProcess !== proc || worker.stopping) return;
@@ -993,6 +1025,9 @@ class StreamManager extends EventEmitter {
 
   private handleProducerStderr(worker: ActiveWorker, text: string): void {
     worker.producerStderrBuffer += text;
+    if (worker.producerStderrBuffer.length > MAX_STDERR_BUFFER_CHARS) {
+      worker.producerStderrBuffer = worker.producerStderrBuffer.slice(-4096);
+    }
     const lines = worker.producerStderrBuffer.split(/[\r\n]+/);
     worker.producerStderrBuffer = lines.pop() ?? '';
 
@@ -1005,6 +1040,12 @@ class StreamManager extends EventEmitter {
         if (prog.frame > worker.producerFrame || prog.encodedTimeSec > 0) {
           if (prog.frame > worker.producerFrame) {
             worker.producerLastAdvanceAtMs = Date.now();
+            if (
+              worker.producerRestartAttempt > 0 &&
+              Date.now() - worker.producerStartedAtMs > 60_000
+            ) {
+              worker.producerRestartAttempt = 0;
+            }
           }
           worker.producerFrame = prog.frame;
           worker.producerFps = prog.fps;
@@ -1075,13 +1116,20 @@ class StreamManager extends EventEmitter {
       worker.producerLastErrorLine ||
       `Media playout exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'none'}).`;
 
+    const missingSourceFile = !fs.existsSync(worker.videoPath);
+    const settings = store.getSettings();
+    const unlimited247 = stream.autoReconnect && settings.maxReconnectAttempts === 0;
+
     worker.producerRestartAttempt += 1;
-    if (worker.producerRestartAttempt > 10 && !worker.hasBeenLive) {
-      void this.finalizeWorkerError(worker, errText);
+    if (missingSourceFile || (!unlimited247 && worker.producerRestartAttempt > 10 && !worker.hasBeenLive)) {
+      void this.finalizeWorkerError(
+        worker,
+        missingSourceFile ? 'Video file is missing from server storage.' : errText,
+      );
       return;
     }
 
-    const delayMs = Math.min(8000, 1000 * worker.producerRestartAttempt);
+    const delayMs = Math.min(15_000, 1000 * Math.min(worker.producerRestartAttempt, 15));
     this.appendLog(
       worker.streamId,
       'warn',
@@ -1196,6 +1244,9 @@ class StreamManager extends EventEmitter {
 
   private handlePublisherStderr(worker: ActiveWorker, text: string): void {
     worker.publisherStderrBuffer += text;
+    if (worker.publisherStderrBuffer.length > MAX_STDERR_BUFFER_CHARS) {
+      worker.publisherStderrBuffer = worker.publisherStderrBuffer.slice(-4096);
+    }
     const lines = worker.publisherStderrBuffer.split(/[\r\n]+/);
     worker.publisherStderrBuffer = lines.pop() ?? '';
 
@@ -1227,6 +1278,7 @@ class StreamManager extends EventEmitter {
         ) {
           worker.hasBeenLive = true;
           worker.reconnectAttempt = 0;
+          worker.producerRestartAttempt = 0;
           const now = new Date().toISOString();
           store.updateStream(worker.streamId, {
             status: 'LIVE',
@@ -1328,9 +1380,16 @@ class StreamManager extends EventEmitter {
     const friendlyError = formatFriendlyError(rawError, worker.tcpConnected, worker.rtmpBaseUrl);
 
     const settings = store.getSettings();
+    const everConfirmedLive = worker.hasBeenLive || stream.lastLiveAt !== null;
+    const unlimited247 = stream.autoReconnect && settings.maxReconnectAttempts === 0;
+    const alreadyPublishing = isTransientAlreadyPublishingError(rawError);
     const immediateReject =
-      !worker.hasBeenLive && isUnrecoverableAuthOrConfigError(rawError, worker.tcpConnected);
-    const maxAttempts = worker.hasBeenLive ? settings.maxReconnectAttempts : MAX_PRE_LIVE_RETRIES;
+      !everConfirmedLive && isUnrecoverableAuthOrConfigError(rawError, worker.tcpConnected);
+    const maxAttempts = unlimited247
+      ? 0
+      : everConfirmedLive
+        ? settings.maxReconnectAttempts
+        : Math.min(settings.maxReconnectAttempts || MAX_PRE_LIVE_RETRIES, MAX_PRE_LIVE_RETRIES);
     const canRetry =
       stream.autoReconnect &&
       !immediateReject &&
@@ -1338,20 +1397,23 @@ class StreamManager extends EventEmitter {
 
     if (canRetry) {
       worker.reconnectAttempt += 1;
-      const baseSec = worker.hasBeenLive
+      const baseSec = everConfirmedLive
         ? Math.max(2, Math.min(4, settings.reconnectBaseDelaySec))
         : settings.reconnectBaseDelaySec;
-      const delaySec = Math.min(
-        20,
-        baseSec * Math.pow(2, Math.min(worker.reconnectAttempt - 1, 3)),
+      const computedDelaySec = Math.min(
+        30,
+        baseSec * Math.pow(2, Math.min(worker.reconnectAttempt - 1, 4)),
       );
+      const delaySec = alreadyPublishing ? Math.max(15, computedDelaySec) : computedDelaySec;
       const nextReconnectCount = stream.reconnectCount + 1;
 
       store.updateStream(worker.streamId, {
         status: 'RECONNECTING',
         pid: worker.producerProcess?.pid ?? null,
         reconnectCount: nextReconnectCount,
-        lastError: friendlyError,
+        lastError: alreadyPublishing
+          ? 'YouTube still releasing previous RTMP ingest session; waiting cleanly before reconnecting...'
+          : friendlyError,
       });
       store.updateHistorySession(worker.sessionId, {
         reconnects: nextReconnectCount,
@@ -1360,7 +1422,9 @@ class StreamManager extends EventEmitter {
       this.appendLog(
         worker.streamId,
         'warn',
-        `RTMP connection interrupted (${friendlyError}). Video playout continuing continuously; reconnecting output in ${delaySec}s (attempt #${worker.reconnectAttempt})...`,
+        alreadyPublishing
+          ? `YouTube ingest session still closing previous socket; continuing video playout and reconnecting in ${delaySec}s (attempt #${worker.reconnectAttempt})...`
+          : `RTMP connection interrupted (${friendlyError}). Video playout continuing continuously; reconnecting output in ${delaySec}s (attempt #${worker.reconnectAttempt})...`,
       );
       this.emitStreamUpdate(worker.streamId);
       this.emitCompositeTelemetry(worker);
@@ -1400,9 +1464,13 @@ class StreamManager extends EventEmitter {
       if (!reachable) {
         if (worker.stopping || this.isShuttingDown) return;
         const settings = store.getSettings();
-        const maxAttempts = worker.hasBeenLive
-          ? settings.maxReconnectAttempts
-          : MAX_PRE_LIVE_RETRIES;
+        const unlimited247 = stream.autoReconnect && settings.maxReconnectAttempts === 0;
+        const everConfirmedLive = worker.hasBeenLive || stream.lastLiveAt !== null;
+        const maxAttempts = unlimited247
+          ? 0
+          : everConfirmedLive
+            ? settings.maxReconnectAttempts
+            : Math.min(settings.maxReconnectAttempts || MAX_PRE_LIVE_RETRIES, MAX_PRE_LIVE_RETRIES);
         if (maxAttempts !== 0 && worker.reconnectAttempt >= maxAttempts) {
           await this.finalizeWorkerError(
             worker,
@@ -1411,11 +1479,11 @@ class StreamManager extends EventEmitter {
           return;
         }
         worker.reconnectAttempt += 1;
-        const retrySec = Math.min(20, 3 * Math.min(worker.reconnectAttempt, 5));
+        const retrySec = Math.min(30, 3 * Math.min(worker.reconnectAttempt, 10));
         this.appendLog(
           worker.streamId,
           'warn',
-          `Ingest ${parsed.hostname}:${port} unreachable (temporary network outage). Playout clock advancing at ${worker.currentPlaybackPositionSec.toFixed(1)}s; retrying in ${retrySec}s...`,
+          `Ingest ${parsed.hostname}:${port} unreachable (temporary network outage). Playout clock advancing at ${worker.currentPlaybackPositionSec.toFixed(1)}s; retrying in ${retrySec}s (attempt #${worker.reconnectAttempt})...`,
         );
         this.schedulePublisherReconnect(worker, retrySec * 1000);
         return;
@@ -1579,7 +1647,7 @@ class StreamManager extends EventEmitter {
         worker.streamId,
         worker.currentPlaybackPositionSec,
         worker.currentMediaTimelineSec,
-        true,
+        false,
       );
       worker.gate.detachSink();
       this.clearWorkerTimers(worker);
@@ -1589,6 +1657,11 @@ class StreamManager extends EventEmitter {
       if (worker.producerProcess && !worker.producerProcess.killed) {
         worker.producerProcess.kill('SIGTERM');
       }
+    }
+    try {
+      store.flushSync();
+    } catch {
+      // ignore
     }
   }
 }

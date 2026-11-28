@@ -185,10 +185,21 @@ export class MpegTsKeyframeGate {
 
     const combined = this.remainder.length > 0 ? Buffer.concat([this.remainder, chunk]) : chunk;
     let offset = 0;
+    let runStart = -1;
+    let runEnd = -1;
+
+    const flushContiguousRun = () => {
+      if (runStart !== -1 && runEnd > runStart) {
+        this.pendingWriteChunks.push(combined.subarray(runStart, runEnd));
+      }
+      runStart = -1;
+      runEnd = -1;
+    };
 
     // Resync onto 0x47 MPEG-TS packet boundaries if ever unaligned
     while (offset + TS_PACKET_SIZE <= combined.length) {
       if (combined[offset] !== TS_SYNC_BYTE) {
+        flushContiguousRun();
         const nextSync = combined.indexOf(TS_SYNC_BYTE, offset + 1);
         if (nextSync === -1) {
           offset = combined.length;
@@ -198,10 +209,31 @@ export class MpegTsKeyframeGate {
         continue;
       }
 
-      const pkt = Buffer.from(combined.subarray(offset, offset + TS_PACKET_SIZE));
-      this.processPacket(pkt);
+      const pkt = combined.subarray(offset, offset + TS_PACKET_SIZE);
+      const outcome = this.processPacket(pkt);
+
+      if (outcome === 'inject_keyframe') {
+        flushContiguousRun();
+        if (this.patPacket && this.pmtPacket) {
+          this.pendingWriteChunks.push(
+            this.patPacket,
+            this.pmtPacket,
+            Buffer.from(pkt),
+          );
+        }
+      } else if (outcome === 'forward') {
+        if (runStart === -1) {
+          runStart = offset;
+        }
+        runEnd = offset + TS_PACKET_SIZE;
+      } else {
+        flushContiguousRun();
+      }
+
       offset += TS_PACKET_SIZE;
     }
+
+    flushContiguousRun();
 
     if (offset < combined.length) {
       this.remainder = Buffer.from(combined.subarray(offset));
@@ -212,30 +244,24 @@ export class MpegTsKeyframeGate {
     this.flushPendingToSink();
   }
 
-  private processPacket(pkt: Buffer): void {
+  private processPacket(pkt: Buffer): 'drop' | 'forward' | 'inject_keyframe' {
     const pid = ((pkt[1] & 0x1f) << 8) | pkt[2];
     const afc = (pkt[3] >> 4) & 0x3;
     const rai =
       (afc === 2 || afc === 3) && pkt[4] > 0 ? (pkt[5] & 0x40) !== 0 : false;
 
     if (pid === 0x0000) {
-      this.patPacket = pkt;
+      this.patPacket = Buffer.from(pkt);
       const parsedPmt = parsePmtPidFromPat(pkt);
       if (parsedPmt !== null) {
         this.pmtPid = parsedPmt;
       }
-      if (this.sink && !this.waitingForKeyframe) {
-        this.pendingWriteChunks.push(pkt);
-      }
-      return;
+      return this.sink && !this.waitingForKeyframe ? 'forward' : 'drop';
     }
 
     if (pid === this.pmtPid) {
-      this.pmtPacket = pkt;
-      if (this.sink && !this.waitingForKeyframe) {
-        this.pendingWriteChunks.push(pkt);
-      }
-      return;
+      this.pmtPacket = Buffer.from(pkt);
+      return this.sink && !this.waitingForKeyframe ? 'forward' : 'drop';
     }
 
     const pes = parsePesPtsSec(pkt);
@@ -264,17 +290,16 @@ export class MpegTsKeyframeGate {
         this.waitingForKeyframe = false;
         this.attachedKeyframeRawPtsSec = pes?.ptsSec ?? this.lastRawVideoPtsSec;
         this.sinkAudioGateCleared = false;
-        this.pendingWriteChunks.push(this.patPacket, this.pmtPacket, pkt);
         this.sink.onAttachedKeyframe?.({
           keyframePtsSec: this.attachedKeyframeRawPtsSec ?? 0,
           unwrappedTimelineSec: this.unwrappedElapsedSec,
         });
-        return;
+        return 'inject_keyframe';
       }
     }
 
     if (!this.sink || this.waitingForKeyframe) {
-      return;
+      return 'drop';
     }
 
     // Drop any stray pre-keyframe audio packets from before our attached IDR timestamp
@@ -288,12 +313,12 @@ export class MpegTsKeyframeGate {
       let diff = pes.ptsSec - this.attachedKeyframeRawPtsSec;
       if (diff < -TS_PTS_WRAP_SEC / 2) diff += TS_PTS_WRAP_SEC;
       if (diff < -0.04) {
-        return;
+        return 'drop';
       }
       this.sinkAudioGateCleared = true;
     }
 
-    this.pendingWriteChunks.push(pkt);
+    return 'forward';
   }
 
   private updateVideoPts(ptsSec: number): void {
@@ -338,7 +363,10 @@ export class MpegTsKeyframeGate {
       return;
     }
 
-    const batch = Buffer.concat(this.pendingWriteChunks);
+    const batch =
+      this.pendingWriteChunks.length === 1
+        ? this.pendingWriteChunks[0]
+        : Buffer.concat(this.pendingWriteChunks);
     this.pendingWriteChunks = [];
 
     if (writable.writableLength > MAX_PUBLISHER_BACKPRESSURE_BYTES) {

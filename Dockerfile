@@ -18,4 +18,4 @@ ENV NODE_ENV=production
 
 EXPOSE 3000 8080
 
-CMD ["node", "--max-old-space-size=256", "server.ts"]
+CMD ["node", "--max-old-space-size=384", "server.ts"]

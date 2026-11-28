@@ -270,6 +270,43 @@ function formatYoutubeApiError(status: number, bodyText: string): string {
 async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
+
+  let observedPublicOrigin: string | null = null;
+  const capturePublicOrigin = (req: Request): void => {
+    if (observedPublicOrigin || req.query?.keepalive) return;
+    const rawHost = (req.get('x-forwarded-host') || req.get('host') || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (!rawHost) return;
+    const hostWithoutPort = rawHost.replace(/:\d+$/, '');
+    // Reject loopback, private/metadata IPs, and single-label internal hostnames (SSRF guard)
+    if (
+      !hostWithoutPort.includes('.') ||
+      /^\d{1,3}(\.\d{1,3}){3}$/.test(hostWithoutPort) ||
+      hostWithoutPort.includes(':') ||
+      hostWithoutPort === 'localhost' ||
+      hostWithoutPort.endsWith('.internal') ||
+      hostWithoutPort.endsWith('.local') ||
+      !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d{1,5})?$/.test(
+        rawHost,
+      )
+    ) {
+      return;
+    }
+    const protoHeader = (req.get('x-forwarded-proto') || req.protocol || 'https')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const proto = protoHeader === 'http' ? 'http' : 'https';
+    observedPublicOrigin = `${proto}://${rawHost}`;
+  };
+
+  app.use((req, _res, next) => {
+    capturePublicOrigin(req);
+    next();
+  });
+
   app.use('/api', (req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
@@ -346,16 +383,23 @@ async function startServer(): Promise<void> {
   }, 25_000);
   wsHeartbeatTimer.unref();
 
-  const rawAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-  const validAppUrl =
-    /^https?:\/\//i.test(rawAppUrl) && !rawAppUrl.includes('MY_APP_URL') ? rawAppUrl : null;
+  const rawEnvUrl = (
+    process.env.APP_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    (process.env.FLY_APP_NAME ? `https://${process.env.FLY_APP_NAME}.fly.dev` : '')
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const validEnvAppUrl =
+    /^https?:\/\//i.test(rawEnvUrl) && !rawEnvUrl.includes('MY_APP_URL') ? rawEnvUrl : null;
 
   const cloudKeepaliveTimer = setInterval(() => {
-    if (!streamManager.hasRunningStreams() || !validAppUrl) return;
-    void fetch(`${validAppUrl}/api/health?keepalive=server`, {
+    if (!streamManager.hasRunningStreams()) return;
+    const targetOrigin = validEnvAppUrl || observedPublicOrigin || `http://127.0.0.1:${PORT}`;
+    void fetch(`${targetOrigin}/api/health?keepalive=server`, {
       signal: AbortSignal.timeout(5000),
     }).catch(() => {});
-  }, 240_000);
+  }, 120_000);
   cloudKeepaliveTimer.unref();
 
   streamManager.on('stream:updated', (stream) => {

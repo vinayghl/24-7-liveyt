@@ -105,6 +105,8 @@ function createInitialStore(): PersistedStore {
 class StoreManager {
   private data: PersistedStore;
   private liveTelemetry = new Map<string, StreamTelemetry>();
+  private asyncPersistInFlight = false;
+  private asyncPersistQueued = false;
 
   constructor() {
     ensureDirectories();
@@ -175,6 +177,34 @@ class StoreManager {
     const tmpPath = `${STORE_FILE}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(target, null, 2), 'utf8');
     fs.renameSync(tmpPath, STORE_FILE);
+  }
+
+  private scheduleAsyncPersist(): void {
+    if (this.asyncPersistInFlight) {
+      this.asyncPersistQueued = true;
+      return;
+    }
+    this.asyncPersistInFlight = true;
+    void (async () => {
+      try {
+        do {
+          this.asyncPersistQueued = false;
+          ensureDirectories();
+          const tmpPath = `${STORE_FILE}.async.tmp`;
+          const serialized = JSON.stringify(this.data, null, 2);
+          await fs.promises.writeFile(tmpPath, serialized, 'utf8');
+          await fs.promises.rename(tmpPath, STORE_FILE);
+        } while (this.asyncPersistQueued);
+      } catch {
+        // Ignore transient async write error; next flush retries cleanly
+      } finally {
+        this.asyncPersistInFlight = false;
+      }
+    })();
+  }
+
+  public flushSync(): void {
+    this.persist();
   }
 
   public toPublicStream(record: StoredStreamRecord): StreamConfigPublic {
@@ -314,7 +344,7 @@ class StoreManager {
     stream.mediaTimelineSec = Math.round(Math.max(0, mediaTimelineSec) * 100) / 100;
     if (persistToDisk) {
       stream.updatedAt = new Date().toISOString();
-      this.persist();
+      this.scheduleAsyncPersist();
     }
   }
 
