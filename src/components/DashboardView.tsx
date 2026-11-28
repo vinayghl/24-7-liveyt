@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import type { StreamConfigPatch, UploadProgressDetail } from '../hooks/useStreamSocket';
+import { useLocalStorageState } from '../hooks/useLocalStorageState';
 import type {
   StreamConfigPublic,
   StreamLogEntry,
@@ -110,8 +111,16 @@ export function DashboardView({
 
   const [busyAction, setBusyAction] = useState<'save' | 'start' | 'stop' | 'restart' | 'thumb' | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
-  const [logFilter, setLogFilter] = useState<'all' | 'error'>('all');
-  const [mutedPreview, setMutedPreview] = useState(true);
+  const [logFilter, setLogFilter] = useLocalStorageState<'all' | 'error'>(
+    'loopcast_log_filter_v1',
+    'all',
+    (v): v is 'all' | 'error' => v === 'all' || v === 'error',
+  );
+  const [mutedPreview, setMutedPreview] = useLocalStorageState<boolean>(
+    'loopcast_preview_muted_v1',
+    true,
+    (v): v is boolean => typeof v === 'boolean',
+  );
   const [useTranscodePreview, setUseTranscodePreview] = useState(false);
   const [previewError, setPreviewError] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -142,15 +151,70 @@ export function DashboardView({
 
   useEffect(() => {
     if (!activeStream) return;
-    setTitle(activeStream.title);
-    setRtmpUrl(activeStream.rtmpUrl);
-    setVideoId(activeStream.videoId ?? '');
-    setLoop(activeStream.loop);
-    setQuality(activeStream.quality);
-    setVerticalFitMode(activeStream.verticalFitMode ?? 'blur');
-    setFps(activeStream.fps);
-    setAutoReconnect(activeStream.autoReconnect);
-    setYtBroadcastInput(activeStream.youtubeBroadcastId ?? '');
+    let nextTitle = activeStream.title;
+    let nextRtmpUrl = activeStream.rtmpUrl;
+    let nextVideoId = activeStream.videoId ?? '';
+    let nextLoop = activeStream.loop;
+    let nextQuality = activeStream.quality;
+    let nextFit = activeStream.verticalFitMode ?? 'blur';
+    let nextFps = activeStream.fps;
+    let nextAutoReconnect = activeStream.autoReconnect;
+    let nextYtBroadcast = activeStream.youtubeBroadcastId ?? '';
+
+    const streamIdle =
+      activeStream.status === 'OFFLINE' || activeStream.status === 'ERROR';
+    if (streamIdle) {
+      try {
+        const rawDraft = window.localStorage.getItem(`loopcast_stream_draft_${activeStream.id}`);
+        if (rawDraft) {
+          const draft = JSON.parse(rawDraft) as Partial<{
+            baseUpdatedAt: string;
+            title: string;
+            rtmpUrl: string;
+            videoId: string;
+            loop: boolean;
+            quality: VideoQualityPreset;
+            verticalFitMode: VerticalFitMode;
+            fps: 30 | 60;
+            autoReconnect: boolean;
+            ytBroadcastInput: string;
+          }>;
+          if (!draft.baseUpdatedAt || draft.baseUpdatedAt === activeStream.updatedAt) {
+            if (typeof draft.title === 'string') nextTitle = draft.title;
+            if (typeof draft.rtmpUrl === 'string') nextRtmpUrl = draft.rtmpUrl;
+            if (typeof draft.videoId === 'string') nextVideoId = draft.videoId;
+            if (typeof draft.loop === 'boolean') nextLoop = draft.loop;
+            if (draft.quality === '1080p' || draft.quality === '720p' || draft.quality === '480p') {
+              nextQuality = draft.quality;
+            }
+            if (
+              draft.verticalFitMode === 'blur' ||
+              draft.verticalFitMode === 'crop' ||
+              draft.verticalFitMode === 'stretch'
+            ) {
+              nextFit = draft.verticalFitMode;
+            }
+            if (draft.fps === 30 || draft.fps === 60) nextFps = draft.fps;
+            if (typeof draft.autoReconnect === 'boolean') nextAutoReconnect = draft.autoReconnect;
+            if (typeof draft.ytBroadcastInput === 'string') nextYtBroadcast = draft.ytBroadcastInput;
+          } else {
+            window.localStorage.removeItem(`loopcast_stream_draft_${activeStream.id}`);
+          }
+        }
+      } catch {
+        // ignore malformed draft
+      }
+    }
+
+    setTitle(nextTitle);
+    setRtmpUrl(nextRtmpUrl);
+    setVideoId(nextVideoId);
+    setLoop(nextLoop);
+    setQuality(nextQuality);
+    setVerticalFitMode(nextFit);
+    setFps(nextFps);
+    setAutoReconnect(nextAutoReconnect);
+    setYtBroadcastInput(nextYtBroadcast);
     setStreamKey('');
     setFormError(null);
     setYtError(null);
@@ -165,6 +229,58 @@ export function DashboardView({
       setRtmpUrl(activeStream.rtmpUrl);
     }
   }, [activeStream?.videoId, activeStream?.rtmpUrl, activeStream?.status]);
+
+  // Persist unsaved edits locally so page refreshes or tab switches never lose form changes
+  useEffect(() => {
+    if (!activeStream) return;
+    if (activeStream.status !== 'OFFLINE' && activeStream.status !== 'ERROR') return;
+    const isDirty =
+      title !== activeStream.title ||
+      rtmpUrl !== activeStream.rtmpUrl ||
+      videoId !== (activeStream.videoId ?? '') ||
+      loop !== activeStream.loop ||
+      quality !== activeStream.quality ||
+      verticalFitMode !== (activeStream.verticalFitMode ?? 'blur') ||
+      fps !== activeStream.fps ||
+      autoReconnect !== activeStream.autoReconnect ||
+      ytBroadcastInput !== (activeStream.youtubeBroadcastId ?? '');
+
+    const key = `loopcast_stream_draft_${activeStream.id}`;
+    try {
+      if (isDirty) {
+        window.localStorage.setItem(
+          key,
+          JSON.stringify({
+            baseUpdatedAt: activeStream.updatedAt,
+            title,
+            rtmpUrl,
+            videoId,
+            loop,
+            quality,
+            verticalFitMode,
+            fps,
+            autoReconnect,
+            ytBroadcastInput,
+          }),
+        );
+      } else {
+        window.localStorage.removeItem(key);
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [
+    activeStream,
+    title,
+    rtmpUrl,
+    videoId,
+    loop,
+    quality,
+    verticalFitMode,
+    fps,
+    autoReconnect,
+    ytBroadcastInput,
+  ]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -243,6 +359,11 @@ export function DashboardView({
     try {
       await onSaveConfig(activeStream.id, buildPatch());
       setStreamKey('');
+      try {
+        window.localStorage.removeItem(`loopcast_stream_draft_${activeStream.id}`);
+      } catch {
+        // ignore
+      }
       onNotify('success', 'Stream configuration encrypted and saved.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to save configuration.';
@@ -259,6 +380,11 @@ export function DashboardView({
       if (!isRunning) {
         await onSaveConfig(activeStream.id, buildPatch());
         setStreamKey('');
+        try {
+          window.localStorage.removeItem(`loopcast_stream_draft_${activeStream.id}`);
+        } catch {
+          // ignore
+        }
       }
       await onStartStream(activeStream.id);
       onNotify('success', 'Broadcast worker started. Connecting to YouTube RTMPS...');
@@ -680,6 +806,7 @@ export function DashboardView({
                             ref={bgVideoRef}
                             key={`bg-${selectedVideo.id}-${usingTranscode ? 'transcode' : 'native'}`}
                             src={previewSrc}
+                            preload="metadata"
                             autoPlay={activeStream.status === 'LIVE'}
                             loop={loop}
                             muted
@@ -693,6 +820,7 @@ export function DashboardView({
                           key={`fg-${selectedVideo.id}-${usingTranscode ? 'transcode' : 'native'}`}
                           src={previewSrc}
                           poster={effectiveThumbSrc ?? undefined}
+                          preload="metadata"
                           controls
                           autoPlay={activeStream.status === 'LIVE'}
                           loop={loop}

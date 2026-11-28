@@ -79,23 +79,139 @@ export interface UploadProgressDetail {
   phase: 'uploading' | 'processing';
 }
 
+const WORKSPACE_CACHE_KEY = 'loopcast_workspace_cache_v1';
+
+interface WorkspaceCacheSnapshot {
+  streams: StreamConfigPublic[];
+  videos: VideoAsset[];
+  history: StreamSessionRecord[];
+  settings: PlatformSettings | null;
+  system: SystemInfo | null;
+  savedAt: string;
+}
+
+function readWorkspaceCache(): WorkspaceCacheSnapshot | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(WORKSPACE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<WorkspaceCacheSnapshot>;
+    if (!Array.isArray(parsed.streams) || parsed.streams.length === 0) return null;
+    return {
+      streams: parsed.streams.map((s) => ({
+        ...s,
+        telemetry: null,
+        pid: null,
+        status: 'OFFLINE',
+      })),
+      videos: Array.isArray(parsed.videos) ? parsed.videos : [],
+      history: Array.isArray(parsed.history) ? parsed.history : [],
+      settings: parsed.settings ?? null,
+      system: parsed.system ?? null,
+      savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeWorkspaceCache(snapshot: {
+  streams: StreamConfigPublic[];
+  videos: VideoAsset[];
+  history: StreamSessionRecord[];
+  settings: PlatformSettings | null;
+  system: SystemInfo | null;
+}): void {
+  if (typeof window === 'undefined' || snapshot.streams.length === 0) return;
+  try {
+    const compact: WorkspaceCacheSnapshot = {
+      streams: snapshot.streams.map((s) => ({ ...s, telemetry: null })),
+      videos: snapshot.videos,
+      history: snapshot.history.slice(0, 60),
+      settings: snapshot.settings,
+      system: snapshot.system,
+      savedAt: new Date().toISOString(),
+    };
+    window.localStorage.setItem(WORKSPACE_CACHE_KEY, JSON.stringify(compact));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function isFreshFactoryStore(data: {
+  streams: StreamConfigPublic[];
+  videos: VideoAsset[];
+  history: StreamSessionRecord[];
+}): boolean {
+  if (data.videos.length > 0 || data.history.length > 0 || data.streams.length !== 1) {
+    return false;
+  }
+  const s = data.streams[0];
+  return (
+    s.title === 'Primary 24/7 Channel' &&
+    !s.hasStreamKey &&
+    s.videoId === null &&
+    s.rtmpUrl === 'rtmps://a.rtmps.youtube.com/live2' &&
+    s.loop === true &&
+    s.quality === '1080p' &&
+    (s.verticalFitMode ?? 'blur') === 'blur' &&
+    s.fps === 30 &&
+    !s.youtubeBroadcastId
+  );
+}
+
+function hasCustomizedBackup(cached: WorkspaceCacheSnapshot | null): boolean {
+  if (!cached || cached.streams.length === 0) return false;
+  if (cached.streams.length > 1) return true;
+  const s = cached.streams[0];
+  if (
+    s.title !== 'Primary 24/7 Channel' ||
+    s.rtmpUrl !== 'rtmps://a.rtmps.youtube.com/live2' ||
+    s.loop !== true ||
+    s.quality !== '1080p' ||
+    (s.verticalFitMode ?? 'blur') !== 'blur' ||
+    s.fps !== 30 ||
+    s.autoReconnect !== true ||
+    Boolean(s.youtubeBroadcastId)
+  ) {
+    return true;
+  }
+  if (
+    cached.settings &&
+    (cached.settings.defaultRtmpUrl !== 'rtmps://a.rtmps.youtube.com/live2' ||
+      cached.settings.autoReconnectDefault !== true ||
+      cached.settings.maxReconnectAttempts !== 0 ||
+      cached.settings.reconnectBaseDelaySec !== 4)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function useStreamSocket() {
+  const initialCacheRef = useRef<WorkspaceCacheSnapshot | null | undefined>(undefined);
+  if (initialCacheRef.current === undefined) {
+    initialCacheRef.current = readWorkspaceCache();
+  }
+  const initialCache = initialCacheRef.current;
+
   const [wsState, setWsState] = useState<WsConnectionState>('connecting');
-  const [isLoaded, setIsLoaded] = useState(false);
+  const [isLoaded, setIsLoaded] = useState(() => Boolean(initialCache));
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [isStaticHostDetected, setIsStaticHostDetected] = useState(false);
   const [backendUrl, setBackendUrlState] = useState<string>(() => getBackendBaseUrl());
-  const [streams, setStreams] = useState<StreamConfigPublic[]>([]);
-  const [videos, setVideos] = useState<VideoAsset[]>([]);
-  const [history, setHistory] = useState<StreamSessionRecord[]>([]);
-  const [settings, setSettings] = useState<PlatformSettings | null>(null);
+  const [streams, setStreams] = useState<StreamConfigPublic[]>(() => initialCache?.streams ?? []);
+  const [videos, setVideos] = useState<VideoAsset[]>(() => initialCache?.videos ?? []);
+  const [history, setHistory] = useState<StreamSessionRecord[]>(() => initialCache?.history ?? []);
+  const [settings, setSettings] = useState<PlatformSettings | null>(() => initialCache?.settings ?? null);
   const [logsByStream, setLogsByStream] = useState<Record<string, StreamLogEntry[]>>({});
-  const [system, setSystem] = useState<SystemInfo | null>(null);
+  const [system, setSystem] = useState<SystemInfo | null>(() => initialCache?.system ?? null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const hasActiveStreamRef = useRef(false);
+  const didAttemptRecoveryRef = useRef(false);
 
   useEffect(() => {
     hasActiveStreamRef.current = streams.some(
@@ -107,9 +223,14 @@ export function useStreamSocket() {
     );
   }, [streams]);
 
+  useEffect(() => {
+    if (!isLoaded || streams.length === 0) return;
+    writeWorkspaceCache({ streams, videos, history, settings, system });
+  }, [isLoaded, streams, videos, history, settings, system]);
+
   const fetchInitialSnapshot = useCallback(async (attempt = 0) => {
     try {
-      const bootstrap = await apiJson<{
+      let bootstrap = await apiJson<{
         streams: StreamConfigPublic[];
         videos: VideoAsset[];
         history: StreamSessionRecord[];
@@ -117,6 +238,88 @@ export function useStreamSocket() {
         logsByStream: Record<string, StreamLogEntry[]>;
         system: SystemInfo;
       }>('/api/bootstrap');
+      if (!mountedRef.current) return;
+
+      // If container restarted cleanly to a blank factory store, restore prior channel settings from browser backup
+      const cached = readWorkspaceCache();
+      if (
+        !didAttemptRecoveryRef.current &&
+        isFreshFactoryStore(bootstrap) &&
+        hasCustomizedBackup(cached) &&
+        cached
+      ) {
+        didAttemptRecoveryRef.current = true;
+        try {
+          if (cached.settings) {
+            const updatedSettings = await apiJson<{ settings: PlatformSettings }>('/api/settings', {
+              method: 'PATCH',
+              body: JSON.stringify({
+                defaultRtmpUrl: cached.settings.defaultRtmpUrl,
+                autoReconnectDefault: cached.settings.autoReconnectDefault,
+                maxReconnectAttempts: cached.settings.maxReconnectAttempts,
+                reconnectBaseDelaySec: cached.settings.reconnectBaseDelaySec,
+              }),
+            });
+            bootstrap.settings = updatedSettings.settings;
+          }
+
+          const firstServerStream = bootstrap.streams[0];
+          const firstCached = cached.streams[0];
+          const restoredStreams: StreamConfigPublic[] = [];
+
+          if (firstServerStream && firstCached) {
+            const patched = await apiJson<{ stream: StreamConfigPublic }>(
+              `/api/streams/${firstServerStream.id}`,
+              {
+                method: 'PATCH',
+                body: JSON.stringify({
+                  title: firstCached.title,
+                  rtmpUrl: firstCached.rtmpUrl,
+                  loop: firstCached.loop,
+                  quality: firstCached.quality,
+                  verticalFitMode: firstCached.verticalFitMode ?? 'blur',
+                  fps: firstCached.fps,
+                  autoReconnect: firstCached.autoReconnect,
+                  ...(firstCached.youtubeBroadcastId
+                    ? {
+                        youtubeBroadcastId: firstCached.youtubeBroadcastId,
+                        youtubeBroadcastTitle: firstCached.youtubeBroadcastTitle ?? null,
+                      }
+                    : {}),
+                }),
+              },
+            );
+            restoredStreams.push(patched.stream);
+          }
+
+          for (let i = 1; i < cached.streams.length; i++) {
+            const item = cached.streams[i];
+            const created = await apiJson<{ stream: StreamConfigPublic }>('/api/streams', {
+              method: 'POST',
+              body: JSON.stringify({
+                title: item.title,
+                rtmpUrl: item.rtmpUrl,
+                loop: item.loop,
+                quality: item.quality,
+                verticalFitMode: item.verticalFitMode ?? 'blur',
+                fps: item.fps,
+                autoReconnect: item.autoReconnect,
+              }),
+            });
+            restoredStreams.push(created.stream);
+          }
+
+          if (restoredStreams.length > 0) {
+            bootstrap = {
+              ...bootstrap,
+              streams: restoredStreams,
+            };
+          }
+        } catch {
+          // Best-effort restore; keep server snapshot
+        }
+      }
+
       if (!mountedRef.current) return;
       setConnectionError(null);
       setIsStaticHostDetected(false);
@@ -134,10 +337,11 @@ export function useStreamSocket() {
       if (err instanceof StaticHostBackendError) {
         setIsStaticHostDetected(true);
         setConnectionError(err.message);
+        setIsLoaded(false);
         return;
       }
       if (attempt < 4) {
-        const delayMs = Math.min(2000, 600 * (attempt + 1));
+        const delayMs = Math.min(1500, 300 * (attempt + 1));
         window.setTimeout(() => {
           void fetchInitialSnapshot(attempt + 1);
         }, delayMs);

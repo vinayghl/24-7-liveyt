@@ -1589,13 +1589,29 @@ async function startServer(): Promise<void> {
       process.argv.some((arg) => arg.includes('tsx')) ||
       !fs.existsSync(distIndex));
 
+  let viteReadyPromise: Promise<void> | null = null;
   if (isDevRuntime) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    let viteMiddleware: ((req: Request, res: Response, next: NextFunction) => void) | null = null;
+    viteReadyPromise = (async () => {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      viteMiddleware = vite.middlewares;
+    })();
+    app.use((req, res, next) => {
+      if (viteMiddleware) {
+        viteMiddleware(req, res, next);
+        return;
+      }
+      void viteReadyPromise!
+        .then(() => {
+          if (viteMiddleware) viteMiddleware(req, res, next);
+          else next();
+        })
+        .catch(next);
     });
-    app.use(vite.middlewares);
   } else {
     app.use(
       '/assets',
@@ -1622,7 +1638,7 @@ async function startServer(): Promise<void> {
 
   const extraServers: http.Server[] = [];
 
-  server.listen(PORT, '0.0.0.0', async () => {
+  server.listen(PORT, '0.0.0.0', () => {
     console.log(
       `LoopCast Studio server running on http://0.0.0.0:${PORT} (${isDevRuntime ? 'dev' : 'production'})`,
     );
@@ -1648,6 +1664,7 @@ async function startServer(): Promise<void> {
     void refreshSystemBinaries().then(() => {
       broadcastWs({ type: 'system:updated', payload: buildSystemInfo() });
     });
+
     // Clean up any stale temporary upload files left from prior restarts
     try {
       for (const entry of fs.readdirSync(VIDEOS_DIR)) {
@@ -1658,21 +1675,31 @@ async function startServer(): Promise<void> {
     } catch {
       // ignore
     }
-    // Backfill thumbnails for any previously uploaded videos
-    for (const v of store.getVideos()) {
-      const hasFile =
-        v.thumbnailFilename && fs.existsSync(resolveSafeThumbnailPath(v.thumbnailFilename));
-      if (!hasFile) {
-        try {
-          await generateAndAttachVideoThumbnail(v);
-        } catch {
-          // ignore if video is missing
+
+    // Resume any active 24/7 streams immediately without blocking HTTP/Vite boot
+    void streamManager.bootstrapRecovery().then(() => {
+      streamManager.startSupervisor();
+    });
+
+    // Backfill thumbnails asynchronously in the background
+    void (async () => {
+      let updatedAny = false;
+      for (const v of store.getVideos()) {
+        const hasFile =
+          v.thumbnailFilename && fs.existsSync(resolveSafeThumbnailPath(v.thumbnailFilename));
+        if (!hasFile) {
+          try {
+            await generateAndAttachVideoThumbnail(v);
+            updatedAny = true;
+          } catch {
+            // ignore if video is missing
+          }
         }
       }
-    }
-    broadcastWs({ type: 'videos:updated', payload: store.getVideos() });
-    await streamManager.bootstrapRecovery();
-    streamManager.startSupervisor();
+      if (updatedAny) {
+        broadcastWs({ type: 'videos:updated', payload: store.getVideos() });
+      }
+    })();
   });
 
   const handleShutdown = () => {

@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { DashboardView } from './components/DashboardView';
+import { useLocalStorageState } from './hooks/useLocalStorageState';
 import { useStreamSocket } from './hooks/useStreamSocket';
 import { formatBytes } from './utils/format';
 
@@ -42,6 +43,15 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof LayoutDashboard
   { id: 'history', label: 'Streaming History', icon: History },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
+
+const isValidNavTab = (value: unknown): value is NavTab =>
+  value === 'dashboard' ||
+  value === 'streams' ||
+  value === 'library' ||
+  value === 'history' ||
+  value === 'settings';
+
+const isStringValue = (value: unknown): value is string => typeof value === 'string';
 
 export default function App() {
   const {
@@ -75,8 +85,16 @@ export default function App() {
     pushThumbnailToYoutube,
   } = useStreamSocket();
 
-  const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
-  const [selectedStreamId, setSelectedStreamId] = useState<string>('');
+  const [activeTab, setActiveTab] = useLocalStorageState<NavTab>(
+    'loopcast_active_tab_v1',
+    'dashboard',
+    isValidNavTab,
+  );
+  const [selectedStreamId, setSelectedStreamId] = useLocalStorageState<string>(
+    'loopcast_selected_stream_id_v1',
+    '',
+    isStringValue,
+  );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toast, setToast] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
   const [customBackendInput, setCustomBackendInput] = useState<string>(backendUrl);
