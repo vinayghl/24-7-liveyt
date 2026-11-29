@@ -184,11 +184,15 @@ export function MyStreamsView({
                       </div>
                     </td>
                     <td className="px-4 py-3.5 font-mono text-xs text-zinc-300 whitespace-nowrap">
-                      {stream.quality === '480p'
-                        ? '480×854'
-                        : stream.quality === '720p'
-                          ? '720×1280'
-                          : '1080×1920'}{' '}
+                      {stream.quality === '2160p'
+                        ? '2160×3840 (4K)'
+                        : stream.quality === '1440p'
+                          ? '1440×2560 (2K)'
+                          : stream.quality === '480p'
+                            ? '480×854'
+                            : stream.quality === '720p'
+                              ? '720×1280'
+                              : '1080×1920'}{' '}
                       9:16 · {(stream.verticalFitMode ?? 'blur').toUpperCase()} · {stream.fps} FPS
                     </td>
                     <td className="px-4 py-3.5 text-right font-mono text-xs text-zinc-200 tabular-nums whitespace-nowrap">
@@ -370,6 +374,8 @@ export function MyStreamsView({
                     onChange={(e) => setQuality(e.target.value as VideoQualityPreset)}
                     className="w-full rounded-lg border border-white/[0.1] bg-[#0B0C10] px-3 py-2 text-xs text-zinc-100"
                   >
+                    <option value="2160p">2160×3840 (4K 9:16)</option>
+                    <option value="1440p">1440×2560 (2K 9:16)</option>
                     <option value="1080p">1080×1920 (9:16 HD)</option>
                     <option value="720p">720×1280 (9:16)</option>
                     <option value="480p">480×854 (9:16 Eco)</option>

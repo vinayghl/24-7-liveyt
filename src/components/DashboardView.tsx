@@ -184,7 +184,13 @@ export function DashboardView({
             if (typeof draft.rtmpUrl === 'string') nextRtmpUrl = draft.rtmpUrl;
             if (typeof draft.videoId === 'string') nextVideoId = draft.videoId;
             if (typeof draft.loop === 'boolean') nextLoop = draft.loop;
-            if (draft.quality === '1080p' || draft.quality === '720p' || draft.quality === '480p') {
+            if (
+              draft.quality === '2160p' ||
+              draft.quality === '1440p' ||
+              draft.quality === '1080p' ||
+              draft.quality === '720p' ||
+              draft.quality === '480p'
+            ) {
               nextQuality = draft.quality;
             }
             if (
@@ -334,7 +340,15 @@ export function DashboardView({
       : 0;
 
   const targetDims =
-    quality === '480p' ? '480×854' : quality === '720p' ? '720×1280' : '1080×1920';
+    quality === '2160p'
+      ? '2160×3840'
+      : quality === '1440p'
+        ? '1440×2560'
+        : quality === '480p'
+          ? '480×854'
+          : quality === '720p'
+            ? '720×1280'
+            : '1080×1920';
 
   const buildPatch = (): StreamConfigPatch => {
     const patch: StreamConfigPatch = {
@@ -799,22 +813,34 @@ export function DashboardView({
                         bg.currentTime = fg.currentTime;
                       }
                     };
+                    const isHighResNative =
+                      Math.max(selectedVideo.width, selectedVideo.height) > 1920;
+                    const useVideoBlurBackdrop =
+                      verticalFitMode === 'blur' && !usingTranscode && !isHighResNative;
                     return (
                       <>
-                        {verticalFitMode === 'blur' && (
-                          <video
-                            ref={bgVideoRef}
-                            key={`bg-${selectedVideo.id}-${usingTranscode ? 'transcode' : 'native'}`}
-                            src={previewSrc}
-                            preload="metadata"
-                            autoPlay={activeStream.status === 'LIVE'}
-                            loop={loop}
-                            muted
-                            playsInline
-                            aria-hidden="true"
-                            className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover blur-xl opacity-75"
-                          />
-                        )}
+                        {verticalFitMode === 'blur' &&
+                          (useVideoBlurBackdrop ? (
+                            <video
+                              ref={bgVideoRef}
+                              key={`bg-${selectedVideo.id}-native`}
+                              src={previewSrc}
+                              preload="metadata"
+                              autoPlay={activeStream.status === 'LIVE'}
+                              loop={loop}
+                              muted
+                              playsInline
+                              aria-hidden="true"
+                              className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover blur-xl opacity-75"
+                            />
+                          ) : effectiveThumbSrc ? (
+                            <img
+                              src={effectiveThumbSrc}
+                              alt=""
+                              aria-hidden="true"
+                              className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover blur-xl opacity-75"
+                            />
+                          ) : null)}
                         <video
                           ref={fgVideoRef}
                           key={`fg-${selectedVideo.id}-${usingTranscode ? 'transcode' : 'native'}`}
@@ -900,7 +926,7 @@ export function DashboardView({
                       <p className="max-w-[230px] text-xs text-zinc-400">
                         {previewError
                           ? 'The source file may still be processing or missing on disk.'
-                          : 'Select or upload a video to preview 1080×1920 Shorts framing before going live.'}
+                          : `Select or upload a video to preview ${targetDims} Shorts framing before going live.`}
                       </p>
                       {previewError && (
                         <button
@@ -1490,9 +1516,21 @@ export function DashboardView({
                     onChange={(e) => setQuality(e.target.value as VideoQualityPreset)}
                     className="w-full rounded-lg border border-white/[0.1] bg-[#0B0C10] px-3 py-2 text-xs text-zinc-100 focus:border-rose-500/60 focus:outline-none disabled:opacity-60"
                   >
-                    <option value="1080p">1080 × 1920 Portrait (9:16 · 4500 kbps)</option>
-                    <option value="720p">720 × 1280 Portrait (9:16 · 3000 kbps)</option>
-                    <option value="480p">480 × 854 Portrait (9:16 · 1800 kbps)</option>
+                    <option value="2160p">
+                      2160 × 3840 Portrait (4K 9:16 · {fps === 60 ? '22000' : '16000'} kbps CBR)
+                    </option>
+                    <option value="1440p">
+                      1440 × 2560 Portrait (2K 9:16 · {fps === 60 ? '12000' : '9000'} kbps CBR)
+                    </option>
+                    <option value="1080p">
+                      1080 × 1920 Portrait (1080p 9:16 · {fps === 60 ? '7500' : '6000'} kbps CBR)
+                    </option>
+                    <option value="720p">
+                      720 × 1280 Portrait (720p 9:16 · {fps === 60 ? '5000' : '3500'} kbps CBR)
+                    </option>
+                    <option value="480p">
+                      480 × 854 Portrait (480p 9:16 · {fps === 60 ? '2500' : '2000'} kbps CBR)
+                    </option>
                   </select>
                 </div>
 

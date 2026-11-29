@@ -1,6 +1,6 @@
 export type StreamStatus = 'OFFLINE' | 'CONNECTING' | 'LIVE' | 'RECONNECTING' | 'ERROR';
 
-export type VideoQualityPreset = '1080p' | '720p' | '480p';
+export type VideoQualityPreset = '2160p' | '1440p' | '1080p' | '720p' | '480p';
 
 export type VerticalFitMode = 'blur' | 'crop' | 'stretch';
 

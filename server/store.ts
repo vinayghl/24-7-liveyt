@@ -129,7 +129,11 @@ class StoreManager {
           ? parsed.streams.map((s) => ({
               ...s,
               quality:
-                s.quality === '1080p' || s.quality === '720p' || s.quality === '480p'
+                s.quality === '2160p' ||
+                s.quality === '1440p' ||
+                s.quality === '1080p' ||
+                s.quality === '720p' ||
+                s.quality === '480p'
                   ? s.quality
                   : '1080p',
               verticalFitMode:

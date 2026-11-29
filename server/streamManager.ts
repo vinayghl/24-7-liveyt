@@ -57,6 +57,7 @@ interface ActiveWorker {
   producerLastAdvanceAtMs: number;
   producerStartedAtMs: number;
   producerCompletedSinglePlay: boolean;
+  producerSlowWarned: boolean;
 
   // Publisher health metrics
   publisherStderrBuffer: string;
@@ -206,13 +207,46 @@ function formatFriendlyError(rawError: string, tcpConnected: boolean, rtmpBaseUr
   return rawError;
 }
 
+interface VerticalEncodingProfile {
+  quality: '2160p' | '1440p' | '1080p' | '720p' | '480p';
+  width: number;
+  height: number;
+  targetKbps: number;
+}
+
+function getVerticalEncodingProfile(
+  quality: StoredStreamRecord['quality'],
+  fps: 30 | 60,
+): VerticalEncodingProfile {
+  switch (quality) {
+    case '2160p':
+      return { quality: '2160p', width: 2160, height: 3840, targetKbps: fps === 60 ? 22000 : 16000 };
+    case '1440p':
+      return { quality: '1440p', width: 1440, height: 2560, targetKbps: fps === 60 ? 12000 : 9000 };
+    case '720p':
+      return { quality: '720p', width: 720, height: 1280, targetKbps: fps === 60 ? 5000 : 3500 };
+    case '480p':
+      return { quality: '480p', width: 480, height: 854, targetKbps: fps === 60 ? 2500 : 2000 };
+    case '1080p':
+    default:
+      return { quality: '1080p', width: 1080, height: 1920, targetKbps: fps === 60 ? 7500 : 6000 };
+  }
+}
+
 function buildProducerArgs(
   stream: StoredStreamRecord,
   video: VideoAsset,
   videoPath: string,
   startOffsetSec: number,
   concurrentStreamsCount: number,
-): { args: string[]; width: number; height: number; fitMode: 'blur' | 'crop' | 'stretch' } {
+): {
+  args: string[];
+  width: number;
+  height: number;
+  fitMode: 'blur' | 'crop' | 'stretch';
+  targetKbps: number;
+  passthrough: boolean;
+} {
   const args: string[] = ['-hide_banner', '-loglevel', 'verbose', '-fflags', '+genpts', '-re'];
 
   if (startOffsetSec > 0.2) {
@@ -225,33 +259,89 @@ function buildProducerArgs(
 
   args.push('-i', videoPath);
 
-  if (!video.hasAudio) {
-    args.push('-re', '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
-  }
-
-  // Shorts-Only Vertical Streaming Mode: NEVER send horizontal 16:9 or raw copy.
-  const effectiveQuality =
-    stream.quality === '480p' || stream.quality === '720p' ? stream.quality : '1080p';
-  const outW = effectiveQuality === '480p' ? 480 : effectiveQuality === '720p' ? 720 : 1080;
-  const outH = effectiveQuality === '480p' ? 854 : effectiveQuality === '720p' ? 1280 : 1920;
-  const videoBitrate =
-    effectiveQuality === '1080p' ? '4500k' : effectiveQuality === '720p' ? '3000k' : '1800k';
-  const bufSize =
-    effectiveQuality === '1080p' ? '9000k' : effectiveQuality === '720p' ? '6000k' : '3600k';
-  // 1-second IDR keyframe interval enables sub-second zero-replay output attachment on reconnect
-  const gop = stream.fps;
+  // Shorts-Only Vertical Streaming Mode: NEVER send horizontal 16:9.
+  const profile = getVerticalEncodingProfile(stream.quality, stream.fps);
+  const { width: outW, height: outH, targetKbps } = profile;
+  const videoBitrate = `${targetKbps}k`;
+  const bufSize = `${targetKbps * 2}k`;
+  // YouTube Studio recommends a 2-second keyframe interval (fps * 2) for efficient CBR ingestion
+  const gop = stream.fps * 2;
   const fitMode: 'blur' | 'crop' | 'stretch' =
     stream.verticalFitMode === 'crop' || stream.verticalFitMode === 'stretch'
       ? stream.verticalFitMode
       : 'blur';
-  const preset = effectiveQuality === '1080p' || stream.fps === 60 ? 'superfast' : 'veryfast';
 
-  if (fitMode === 'blur') {
-    const bgW = 270;
-    const bgH = 480;
+  const cpuCount = Math.max(1, os.cpus().length || 2);
+  const isSourceAlreadyVertical916 =
+    video.width > 0 &&
+    video.height > 0 &&
+    video.width < video.height &&
+    Math.abs(video.width / video.height - 9 / 16) < 0.025;
+
+  // On <= 4 vCPU hosts, native 4K/2K Portrait 9:16 H.264+AAC sources matching exact output dimensions & YouTube bitrate
+  // can stream smoothly at 1.00x via lossless bitstream copy without overloading CPU.
+  const canUsePortraitHighResPassthrough =
+    cpuCount <= 4 &&
+    (profile.quality === '2160p' || profile.quality === '1440p') &&
+    video.width === outW &&
+    video.height === outH &&
+    outW < outH &&
+    video.videoCodec.toLowerCase() === 'h264' &&
+    video.hasAudio &&
+    (video.audioCodec || '').toLowerCase() === 'aac' &&
+    video.bitrateKbps >= Math.round(targetKbps * 0.75) &&
+    Math.abs(video.fps - stream.fps) <= 1.5;
+
+  if (canUsePortraitHighResPassthrough) {
+    args.push(
+      '-map',
+      '0:v:0',
+      '-map',
+      '0:a:0',
+      '-c:v',
+      'copy',
+      '-bsf:v',
+      'h264_mp4toannexb',
+      '-c:a',
+      'copy',
+      '-muxdelay',
+      '0',
+      '-muxpreload',
+      '0',
+      '-mpegts_flags',
+      '+resend_headers',
+      '-pat_period',
+      '0.1',
+      '-max_muxing_queue_size',
+      '1024',
+      '-f',
+      'mpegts',
+      'pipe:1',
+    );
+
+    return {
+      args,
+      width: outW,
+      height: outH,
+      fitMode,
+      targetKbps: video.bitrateKbps,
+      passthrough: true,
+    };
+  }
+
+  if (!video.hasAudio) {
+    args.push('-re', '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+  }
+
+  // Use 'ultrafast' so live software transcoding always clears >= 1.0x real-time without YouTube buffering/loading stalls
+  const preset = 'ultrafast';
+
+  if (fitMode === 'blur' && !isSourceAlreadyVertical916) {
+    const bgW = 180;
+    const bgH = 320;
     args.push(
       '-filter_complex',
-      `[0:v]split=2[bg_src][fg_src];[bg_src]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase,crop=${bgW}:${bgH},boxblur=12:2,scale=${outW}:${outH}:flags=bilinear[bg];[fg_src]scale=${outW}:${outH}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]`,
+      `[0:v]split=2[bg_src][fg_src];[bg_src]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bgW}:${bgH},boxblur=8:1,scale=${outW}:${outH}:flags=fast_bilinear[bg];[fg_src]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=fast_bilinear[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]`,
       '-map',
       '[vout]',
     );
@@ -266,8 +356,10 @@ function buildProducerArgs(
   } else {
     const vf =
       fitMode === 'crop'
-        ? `scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},setsar=1,format=yuv420p`
-        : `scale=${outW}:${outH},setsar=1,format=yuv420p`;
+        ? `scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${outW}:${outH},setsar=1,format=yuv420p`
+        : fitMode === 'blur'
+          ? `scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p`
+          : `scale=${outW}:${outH}:flags=fast_bilinear,setsar=1,format=yuv420p`;
 
     if (!video.hasAudio) {
       args.push('-map', '0:v:0', '-map', '1:a:0');
@@ -280,8 +372,10 @@ function buildProducerArgs(
     args.push('-vf', vf);
   }
 
-  const cpuCount = Math.max(1, os.cpus().length || 2);
-  const encoderThreads = concurrentStreamsCount >= 2 && cpuCount <= 2 ? 1 : Math.min(2, cpuCount);
+  const encoderThreads =
+    concurrentStreamsCount <= 1
+      ? '0'
+      : String(Math.max(2, Math.floor(cpuCount / concurrentStreamsCount)));
 
   args.push(
     '-c:v',
@@ -289,7 +383,7 @@ function buildProducerArgs(
     '-preset',
     preset,
     '-threads',
-    String(encoderThreads),
+    encoderThreads,
     '-r',
     String(stream.fps),
     '-g',
@@ -298,12 +392,18 @@ function buildProducerArgs(
     String(gop),
     '-sc_threshold',
     '0',
+    '-flags',
+    '+cgop',
     '-b:v',
+    videoBitrate,
+    '-minrate',
     videoBitrate,
     '-maxrate',
     videoBitrate,
     '-bufsize',
     bufSize,
+    '-x264-params',
+    'nal-hrd=cbr:force-cfr=1:filler=1',
     '-c:a',
     'aac',
     '-b:a',
@@ -327,7 +427,7 @@ function buildProducerArgs(
     'pipe:1',
   );
 
-  return { args, width: outW, height: outH, fitMode };
+  return { args, width: outW, height: outH, fitMode, targetKbps, passthrough: false };
 }
 
 function buildPublisherArgs(timelineOffsetSec: number, rtmpDestination: string): string[] {
@@ -335,14 +435,12 @@ function buildPublisherArgs(timelineOffsetSec: number, rtmpDestination: string):
     '-hide_banner',
     '-loglevel',
     'verbose',
-    '-fflags',
-    '+nobuffer',
     '-flags',
     'low_delay',
     '-analyzeduration',
-    '2000000',
+    '500000',
     '-probesize',
-    '2097152',
+    '524288',
     '-copyts',
     '-f',
     'mpegts',
@@ -829,6 +927,7 @@ class StreamManager extends EventEmitter {
         producerLastAdvanceAtMs: Date.now(),
         producerStartedAtMs: Date.now(),
         producerCompletedSinglePlay: false,
+        producerSlowWarned: false,
 
         publisherStderrBuffer: '',
         publisherLastErrorLine: null,
@@ -963,7 +1062,7 @@ class StreamManager extends EventEmitter {
     );
 
     worker.gate.resetForNewProducer();
-    const { args, width, height, fitMode } = buildProducerArgs(
+    const { args, width, height, fitMode, targetKbps, passthrough } = buildProducerArgs(
       stream,
       worker.video,
       worker.videoPath,
@@ -979,9 +1078,13 @@ class StreamManager extends EventEmitter {
     this.appendLog(
       worker.streamId,
       'info',
-      `Starting continuous Vertical 9:16 playout (${width}x${height} · Fit: ${fitMode.toUpperCase()} · ${stream.fps} FPS · ${
-        stream.loop ? 'Infinite Loop' : 'Play Once'
-      }${seekNote})`,
+      passthrough
+        ? `Starting lossless 9:16 portrait passthrough (${width}x${height} · ~${targetKbps} kbps · ${stream.fps} FPS · ${
+            stream.loop ? 'Infinite Loop' : 'Play Once'
+          }${seekNote})`
+        : `Starting continuous Vertical 9:16 CBR playout (${width}x${height} · ${targetKbps} kbps CBR · Fit: ${fitMode.toUpperCase()} · ${stream.fps} FPS · ${
+            stream.loop ? 'Infinite Loop' : 'Play Once'
+          }${seekNote})`,
     );
 
     const proc = spawn('ffmpeg', args, {
@@ -996,6 +1099,7 @@ class StreamManager extends EventEmitter {
     worker.producerDropped = 0;
     worker.producerDuped = 0;
     worker.producerCompletedSinglePlay = false;
+    worker.producerSlowWarned = false;
     worker.producerLastAdvanceAtMs = Date.now();
     worker.producerStartedAtMs = Date.now();
 
@@ -1051,6 +1155,22 @@ class StreamManager extends EventEmitter {
           worker.producerFps = prog.fps;
           worker.producerDropped = prog.drop;
           worker.producerDuped = prog.dup;
+          const streamCfg = store.getStreamById(worker.streamId);
+          if (
+            streamCfg &&
+            !worker.producerSlowWarned &&
+            Date.now() - worker.producerStartedAtMs > 15_000 &&
+            prog.fps > 1 &&
+            prog.fps < streamCfg.fps * 0.85
+          ) {
+            worker.producerSlowWarned = true;
+            const prof = getVerticalEncodingProfile(streamCfg.quality, streamCfg.fps);
+            this.appendLog(
+              worker.streamId,
+              'warn',
+              `Encode speed (${prog.fps.toFixed(1)} fps) is below target ${streamCfg.fps} FPS on this CPU. Switch to 1080p or upload a native ${prof.width}x${prof.height} H.264/AAC MP4 for lossless passthrough.`,
+            );
+          }
           this.updateContinuousClock(worker, prog.encodedTimeSec);
           if (!worker.publisherProcess) {
             this.emitCompositeTelemetry(worker);

@@ -87,7 +87,7 @@ export function validateStreamKey(rawKey: string): { valid: boolean; trimmed?: s
 }
 
 export function validateQualityPreset(raw: unknown): VideoQualityPreset {
-  if (raw === '1080p' || raw === '720p' || raw === '480p') {
+  if (raw === '2160p' || raw === '1440p' || raw === '1080p' || raw === '720p' || raw === '480p') {
     return raw;
   }
   return '1080p';
