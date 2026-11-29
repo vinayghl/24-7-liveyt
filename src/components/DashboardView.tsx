@@ -1526,10 +1526,10 @@ export function DashboardView({
                       1080 × 1920 Portrait (1080p 9:16 · {fps === 60 ? '7500' : '6000'} kbps CBR)
                     </option>
                     <option value="720p">
-                      720 × 1280 Portrait (720p 9:16 · {fps === 60 ? '5000' : '3500'} kbps CBR)
+                      720 × 1280 Portrait (720p 9:16 · {fps === 60 ? '5500' : '4000'} kbps CBR)
                     </option>
                     <option value="480p">
-                      480 × 854 Portrait (480p 9:16 · {fps === 60 ? '2500' : '2000'} kbps CBR)
+                      480 × 854 Portrait (480p 9:16 · {fps === 60 ? '3000' : '2500'} kbps CBR)
                     </option>
                   </select>
                 </div>

@@ -42,6 +42,10 @@ interface ActiveWorker {
 
   // Continuous playback timeline ledger (independent of frontend & output reconnects)
   startOffsetSec: number;
+  sessionBaseTimelineOffsetSec: number;
+  producerWrapRolloverSec: number;
+  producerTsOffsetSec: number;
+  producerIsTailPass: boolean;
   baseTimelineOffsetSec: number;
   currentPlaybackPositionSec: number;
   currentMediaTimelineSec: number;
@@ -90,6 +94,25 @@ const PUBLISHER_HANDSHAKE_TIMEOUT_MS = 45_000;
 const PRODUCER_FREEZE_TIMEOUT_MS = 35_000;
 const POSITION_PERSIST_INTERVAL_MS = 15_000;
 const MAX_STDERR_BUFFER_CHARS = 16_384;
+// 2^33 / 90000 Hz = exact 33-bit MPEG-TS PTS wrap interval (~26.512 hours)
+const TS_PTS_WRAP_SEC = 8589934592 / 90000;
+
+function normalizeLoopStartOffset(offsetSec: number, durationSec: number, loop: boolean): number {
+  if (!Number.isFinite(offsetSec) || offsetSec <= 0 || !Number.isFinite(durationSec) || durationSec <= 0) {
+    return 0;
+  }
+  if (loop) {
+    const mod = ((offsetSec % durationSec) + durationSec) % durationSec;
+    const minTailSec = Math.min(5.0, durationSec * 0.25);
+    // Avoid seeking into the final <5s tail or redundant <0.5s seek; snap cleanly to loop start (0)
+    if (mod < 0.5 || mod >= durationSec - minTailSec) {
+      return 0;
+    }
+    return mod;
+  }
+  const safeMax = Math.max(0, durationSec - Math.min(2.0, durationSec * 0.25));
+  return Math.min(safeMax, offsetSec);
+}
 
 function parseDurationToSeconds(timeStr: string): number {
   const parts = timeStr.split(':');
@@ -224,9 +247,9 @@ function getVerticalEncodingProfile(
     case '1440p':
       return { quality: '1440p', width: 1440, height: 2560, targetKbps: fps === 60 ? 12000 : 9000 };
     case '720p':
-      return { quality: '720p', width: 720, height: 1280, targetKbps: fps === 60 ? 5000 : 3500 };
+      return { quality: '720p', width: 720, height: 1280, targetKbps: fps === 60 ? 5500 : 4000 };
     case '480p':
-      return { quality: '480p', width: 480, height: 854, targetKbps: fps === 60 ? 2500 : 2000 };
+      return { quality: '480p', width: 480, height: 854, targetKbps: fps === 60 ? 3000 : 2500 };
     case '1080p':
     default:
       return { quality: '1080p', width: 1080, height: 1920, targetKbps: fps === 60 ? 7500 : 6000 };
@@ -238,6 +261,7 @@ function buildProducerArgs(
   video: VideoAsset,
   videoPath: string,
   startOffsetSec: number,
+  producerTsOffsetSec: number,
   concurrentStreamsCount: number,
 ): {
   args: string[];
@@ -246,14 +270,17 @@ function buildProducerArgs(
   fitMode: 'blur' | 'crop' | 'stretch';
   targetKbps: number;
   passthrough: boolean;
+  isTailPass: boolean;
 } {
   const args: string[] = ['-hide_banner', '-loglevel', 'verbose', '-fflags', '+genpts', '-re'];
 
-  if (startOffsetSec > 0.2) {
+  // CRITICAL: Never combine `-ss` with `-stream_loop -1` in FFmpeg (causes EOF seek loops & negative PTS).
+  // When resuming >= 0.5s mid-file in loop mode, run a Phase 1 tail pass with `-ss` and NO `-stream_loop`,
+  // then seamlessly hand off to Phase 2 infinite loop (`-stream_loop -1` with no `-ss`) at EOF.
+  const isTailPass = startOffsetSec >= 0.5;
+  if (isTailPass) {
     args.push('-ss', startOffsetSec.toFixed(3));
-  }
-
-  if (stream.loop) {
+  } else if (stream.loop) {
     args.push('-stream_loop', '-1');
   }
 
@@ -304,6 +331,11 @@ function buildProducerArgs(
       'h264_mp4toannexb',
       '-c:a',
       'copy',
+    );
+    if (producerTsOffsetSec > 0.01) {
+      args.push('-output_ts_offset', producerTsOffsetSec.toFixed(3));
+    }
+    args.push(
       '-muxdelay',
       '0',
       '-muxpreload',
@@ -314,6 +346,8 @@ function buildProducerArgs(
       '0.1',
       '-max_muxing_queue_size',
       '1024',
+      '-flush_packets',
+      '1',
       '-f',
       'mpegts',
       'pipe:1',
@@ -326,11 +360,13 @@ function buildProducerArgs(
       fitMode,
       targetKbps: video.bitrateKbps,
       passthrough: true,
+      isTailPass,
     };
   }
 
   if (!video.hasAudio) {
-    args.push('-re', '-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
+    // Only the main video input uses `-re`; applying a second `-re` to anullsrc creates dual-clock pacing jitter
+    args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
   }
 
   // Use 'ultrafast' so live software transcoding always clears >= 1.0x real-time without YouTube buffering/loading stalls
@@ -384,6 +420,8 @@ function buildProducerArgs(
     preset,
     '-threads',
     encoderThreads,
+    '-vsync',
+    'cfr',
     '-r',
     String(stream.fps),
     '-g',
@@ -412,6 +450,13 @@ function buildProducerArgs(
     '44100',
     '-ac',
     '2',
+  );
+
+  if (producerTsOffsetSec > 0.01) {
+    args.push('-output_ts_offset', producerTsOffsetSec.toFixed(3));
+  }
+
+  args.push(
     '-muxdelay',
     '0',
     '-muxpreload',
@@ -422,12 +467,14 @@ function buildProducerArgs(
     '0.1',
     '-max_muxing_queue_size',
     '1024',
+    '-flush_packets',
+    '1',
     '-f',
     'mpegts',
     'pipe:1',
   );
 
-  return { args, width: outW, height: outH, fitMode, targetKbps, passthrough: false };
+  return { args, width: outW, height: outH, fitMode, targetKbps, passthrough: false, isTailPass };
 }
 
 function buildPublisherArgs(timelineOffsetSec: number, rtmpDestination: string): string[] {
@@ -460,6 +507,8 @@ function buildPublisherArgs(timelineOffsetSec: number, rtmpDestination: string):
     Math.max(0, timelineOffsetSec).toFixed(3),
     '-max_muxing_queue_size',
     '1024',
+    '-flush_packets',
+    '1',
     '-flvflags',
     'no_duration_filesize',
     '-f',
@@ -671,8 +720,8 @@ class StreamManager extends EventEmitter {
     if (!stream) return;
 
     const gateStats = worker.gate.getStats();
-    const producerElapsed = Math.max(gateStats.unwrappedElapsedSec, fallbackElapsedSec);
-    const rawPos = worker.startOffsetSec + producerElapsed;
+    const currentRunElapsed = Math.max(gateStats.unwrappedElapsedSec, fallbackElapsedSec);
+    const rawPos = worker.startOffsetSec + currentRunElapsed;
     const duration = worker.video.durationSec;
 
     if (duration > 0) {
@@ -688,7 +737,11 @@ class StreamManager extends EventEmitter {
       worker.loopCount = 1;
     }
 
-    worker.currentMediaTimelineSec = worker.baseTimelineOffsetSec + producerElapsed;
+    worker.currentMediaTimelineSec =
+      worker.sessionBaseTimelineOffsetSec +
+      worker.producerWrapRolloverSec +
+      worker.producerTsOffsetSec +
+      currentRunElapsed;
     store.updateStreamPlaybackState(
       worker.streamId,
       worker.currentPlaybackPositionSec,
@@ -856,13 +909,8 @@ class StreamManager extends EventEmitter {
       const sessionId = `sess_${crypto.randomUUID().slice(0, 10)}`;
 
       const savedPos = stream.playbackPositionSec ?? 0;
-      const startOffsetSec =
-        video.durationSec > 0
-          ? stream.loop
-            ? savedPos % video.durationSec
-            : Math.min(Math.max(0, video.durationSec - 0.5), savedPos)
-          : 0;
-      const baseTimelineOffsetSec = stream.mediaTimelineSec ?? 0;
+      const startOffsetSec = normalizeLoopStartOffset(savedPos, video.durationSec, stream.loop);
+      const sessionBaseTimelineOffsetSec = stream.mediaTimelineSec ?? 0;
 
       store.setTelemetry(streamId, null);
       store.updateStream(streamId, {
@@ -913,9 +961,13 @@ class StreamManager extends EventEmitter {
         gate,
 
         startOffsetSec,
-        baseTimelineOffsetSec,
+        sessionBaseTimelineOffsetSec,
+        producerWrapRolloverSec: 0,
+        producerTsOffsetSec: 0,
+        producerIsTailPass: startOffsetSec >= 0.5,
+        baseTimelineOffsetSec: sessionBaseTimelineOffsetSec,
         currentPlaybackPositionSec: startOffsetSec,
-        currentMediaTimelineSec: baseTimelineOffsetSec,
+        currentMediaTimelineSec: sessionBaseTimelineOffsetSec,
         loopCount: video.durationSec > 0 ? Math.floor(startOffsetSec / video.durationSec) + 1 : 1,
 
         producerStderrBuffer: '',
@@ -1062,18 +1114,19 @@ class StreamManager extends EventEmitter {
     );
 
     worker.gate.resetForNewProducer();
-    const { args, width, height, fitMode, targetKbps, passthrough } = buildProducerArgs(
+    const { args, width, height, fitMode, targetKbps, passthrough, isTailPass } = buildProducerArgs(
       stream,
       worker.video,
       worker.videoPath,
       worker.startOffsetSec,
+      worker.producerTsOffsetSec,
       concurrentStreamsCount,
     );
+    worker.producerIsTailPass = isTailPass;
 
-    const seekNote =
-      worker.startOffsetSec > 0.25
-        ? ` · Resuming at ${worker.startOffsetSec.toFixed(1)}s`
-        : '';
+    const seekNote = isTailPass
+      ? ` · Tail resume at ${worker.startOffsetSec.toFixed(1)}s before seamless loop`
+      : '';
 
     this.appendLog(
       worker.streamId,
@@ -1222,13 +1275,60 @@ class StreamManager extends EventEmitter {
       return;
     }
 
-    // Unexpected producer exit: preserve current playback position & timeline!
-    worker.startOffsetSec = worker.currentPlaybackPositionSec;
+    // Compute strictly monotonic Stage 1 PTS offset (clear both final video and AAC audio frame tails)
+    const gateStats = worker.gate.getStats();
+    const frameStepSec = Math.max(0.1, 2 / stream.fps);
+    if (gateStats.lastVideoPtsSec !== null || gateStats.unwrappedElapsedSec > 0) {
+      worker.producerWrapRolloverSec += gateStats.wrapOffsetSec;
+      const prevEndInEpoch =
+        gateStats.lastVideoPtsSec !== null
+          ? gateStats.lastVideoPtsSec
+          : worker.producerTsOffsetSec + Math.max(0, gateStats.unwrappedElapsedSec - gateStats.wrapOffsetSec);
+      let nextProducerTsOffset =
+        Math.max(
+          worker.producerTsOffsetSec + Math.max(0, gateStats.unwrappedElapsedSec - gateStats.wrapOffsetSec),
+          prevEndInEpoch,
+        ) + frameStepSec;
+      if (nextProducerTsOffset >= TS_PTS_WRAP_SEC) {
+        const wraps = Math.floor(nextProducerTsOffset / TS_PTS_WRAP_SEC);
+        worker.producerWrapRolloverSec += wraps * TS_PTS_WRAP_SEC;
+        nextProducerTsOffset -= wraps * TS_PTS_WRAP_SEC;
+      }
+      worker.producerTsOffsetSec = nextProducerTsOffset;
+    }
+
+    // Phase 1 tail pass completed cleanly at EOF -> immediately launch Phase 2 infinite loop with zero output drop
+    if (stream.loop && worker.producerIsTailPass && code === 0) {
+      worker.startOffsetSec = 0;
+      worker.producerIsTailPass = false;
+      worker.producerRestartAttempt = 0;
+      worker.baseTimelineOffsetSec = worker.currentMediaTimelineSec;
+      store.updateStreamPlaybackState(
+        worker.streamId,
+        0,
+        worker.currentMediaTimelineSec,
+        true,
+      );
+      this.appendLog(
+        worker.streamId,
+        'info',
+        `Resume tail finished cleanly at EOF (timeline ${worker.currentMediaTimelineSec.toFixed(1)}s). Switching seamlessly to infinite loop without dropping RTMP output...`,
+      );
+      this.spawnProducer(worker);
+      return;
+    }
+
+    // Unexpected producer exit: preserve current playback position & monotonic timeline!
+    worker.startOffsetSec = normalizeLoopStartOffset(
+      worker.currentPlaybackPositionSec,
+      worker.video.durationSec,
+      stream.loop,
+    );
     worker.baseTimelineOffsetSec = worker.currentMediaTimelineSec;
     store.updateStreamPlaybackState(
       worker.streamId,
       worker.startOffsetSec,
-      worker.baseTimelineOffsetSec,
+      worker.currentMediaTimelineSec,
       true,
     );
 
@@ -1272,7 +1372,9 @@ class StreamManager extends EventEmitter {
     worker.publisherSpawning = true;
     try {
       const gateStats = worker.gate.getStats();
-      const timelineOffsetSec = worker.baseTimelineOffsetSec + gateStats.wrapOffsetSec;
+      // Stage 1 carries producerTsOffsetSec natively inside MPEG-TS timestamps; Stage 2 adds only session baseline + wraps.
+      const timelineOffsetSec =
+        worker.sessionBaseTimelineOffsetSec + worker.producerWrapRolloverSec + gateStats.wrapOffsetSec;
       const rtmpDestination = `${worker.rtmpBaseUrl}/${worker.secretKey}`;
       const args = buildPublisherArgs(timelineOffsetSec, rtmpDestination);
 
@@ -1314,10 +1416,15 @@ class StreamManager extends EventEmitter {
           onAttachedKeyframe: ({ unwrappedTimelineSec }) => {
             if (worker.publisherProcess !== proc || worker.stopping) return;
             worker.publisherLastAdvanceAtMs = Date.now();
+            const attachedTimelineSec =
+              worker.sessionBaseTimelineOffsetSec +
+              worker.producerWrapRolloverSec +
+              worker.producerTsOffsetSec +
+              unwrappedTimelineSec;
             this.appendLog(
               worker.streamId,
               'info',
-              `Output attached cleanly at live keyframe (media pos ${worker.currentPlaybackPositionSec.toFixed(1)}s · timeline ${(worker.baseTimelineOffsetSec + unwrappedTimelineSec).toFixed(1)}s).`,
+              `Output attached cleanly at live keyframe (media pos ${worker.currentPlaybackPositionSec.toFixed(1)}s · timeline ${attachedTimelineSec.toFixed(1)}s).`,
             );
           },
           onBackpressureStall: (bufferedBytes) => {
@@ -1616,7 +1723,11 @@ class StreamManager extends EventEmitter {
 
     // Ensure producer is running; if producer died silently, bring it up at saved offset first
     if (!worker.producerProcess && !worker.producerRestartTimer) {
-      worker.startOffsetSec = worker.currentPlaybackPositionSec;
+      worker.startOffsetSec = normalizeLoopStartOffset(
+        worker.currentPlaybackPositionSec,
+        worker.video.durationSec,
+        stream.loop,
+      );
       worker.baseTimelineOffsetSec = worker.currentMediaTimelineSec;
       this.spawnProducer(worker);
     }
