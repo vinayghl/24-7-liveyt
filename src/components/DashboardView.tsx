@@ -816,7 +816,7 @@ export function DashboardView({
                     const isHighResNative =
                       Math.max(selectedVideo.width, selectedVideo.height) > 1920;
                     const useVideoBlurBackdrop =
-                      verticalFitMode === 'blur' && !usingTranscode && !isHighResNative;
+                      verticalFitMode === 'blur' && !usingTranscode && !isHighResNative && !isRunning;
                     return (
                       <>
                         {verticalFitMode === 'blur' &&

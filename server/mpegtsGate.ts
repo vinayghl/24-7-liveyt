@@ -4,7 +4,7 @@ const TS_PACKET_SIZE = 188;
 const TS_SYNC_BYTE = 0x47;
 // 2^33 / 90000 Hz = exact 33-bit MPEG-TS PTS wrap interval (~26.512 hours)
 const TS_PTS_WRAP_SEC = 8589934592 / 90000;
-const MAX_PUBLISHER_BACKPRESSURE_BYTES = 6 * 1024 * 1024;
+const MAX_PUBLISHER_BACKPRESSURE_BYTES = 16 * 1024 * 1024;
 
 export interface ActiveSinkCallbacks {
   writable: Writable;

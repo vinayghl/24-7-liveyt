@@ -1,4 +1,4 @@
-import { Suspense, lazy, useState } from 'react';
+import { useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -17,22 +17,13 @@ import {
   X,
 } from 'lucide-react';
 import { DashboardView } from './components/DashboardView';
+import { HistoryView } from './components/HistoryView';
+import { MyStreamsView } from './components/MyStreamsView';
+import { SettingsView } from './components/SettingsView';
+import { VideoLibraryView } from './components/VideoLibraryView';
 import { useLocalStorageState } from './hooks/useLocalStorageState';
 import { useStreamSocket } from './hooks/useStreamSocket';
 import { formatBytes } from './utils/format';
-
-const HistoryView = lazy(() =>
-  import('./components/HistoryView').then((m) => ({ default: m.HistoryView })),
-);
-const MyStreamsView = lazy(() =>
-  import('./components/MyStreamsView').then((m) => ({ default: m.MyStreamsView })),
-);
-const SettingsView = lazy(() =>
-  import('./components/SettingsView').then((m) => ({ default: m.SettingsView })),
-);
-const VideoLibraryView = lazy(() =>
-  import('./components/VideoLibraryView').then((m) => ({ default: m.VideoLibraryView })),
-);
 
 type NavTab = 'dashboard' | 'streams' | 'library' | 'history' | 'settings';
 
@@ -386,59 +377,53 @@ export default function App() {
                 />
               )}
 
-              <Suspense
-                fallback={
-                  <div className="h-64 animate-pulse rounded-xl border border-white/[0.06] bg-white/[0.02]" />
-                }
-              >
-                {activeTab === 'streams' && (
-                  <MyStreamsView
-                    streams={streams}
-                    videos={videos}
-                    defaultRtmpUrl={settings?.defaultRtmpUrl ?? 'rtmps://a.rtmps.youtube.com/live2'}
-                    onCreateStream={createStream}
-                    onDeleteStream={deleteStream}
-                    onStartStream={startStream}
-                    onStopStream={stopStream}
-                    onRestartStream={restartStream}
-                    onOpenInDashboard={(id) => {
-                      setSelectedStreamId(id);
-                      setActiveTab('dashboard');
-                    }}
-                    onNotify={notify}
-                  />
-                )}
+              {activeTab === 'streams' && (
+                <MyStreamsView
+                  streams={streams}
+                  videos={videos}
+                  defaultRtmpUrl={settings?.defaultRtmpUrl ?? 'rtmps://a.rtmps.youtube.com/live2'}
+                  onCreateStream={createStream}
+                  onDeleteStream={deleteStream}
+                  onStartStream={startStream}
+                  onStopStream={stopStream}
+                  onRestartStream={restartStream}
+                  onOpenInDashboard={(id) => {
+                    setSelectedStreamId(id);
+                    setActiveTab('dashboard');
+                  }}
+                  onNotify={notify}
+                />
+              )}
 
-                {activeTab === 'library' && (
-                  <VideoLibraryView
-                    videos={videos}
-                    streams={streams}
-                    selectedStreamId={effectiveStreamId}
-                    storageUsedBytes={storageUsedBytes}
-                    storageLimitBytes={storageLimitBytes}
-                    maxUploadBytes={maxUploadBytes}
-                    onUploadVideo={uploadVideoWithProgress}
-                    onDeleteVideo={deleteVideo}
-                    onSelectForStream={async (streamId, vidId) => {
-                      await updateStreamConfig(streamId, { videoId: vidId });
-                    }}
-                    onUploadVideoThumbnail={uploadVideoThumbnail}
-                    onCaptureVideoThumbnail={captureVideoThumbnail}
-                    onNotify={notify}
-                  />
-                )}
+              {activeTab === 'library' && (
+                <VideoLibraryView
+                  videos={videos}
+                  streams={streams}
+                  selectedStreamId={effectiveStreamId}
+                  storageUsedBytes={storageUsedBytes}
+                  storageLimitBytes={storageLimitBytes}
+                  maxUploadBytes={maxUploadBytes}
+                  onUploadVideo={uploadVideoWithProgress}
+                  onDeleteVideo={deleteVideo}
+                  onSelectForStream={async (streamId, vidId) => {
+                    await updateStreamConfig(streamId, { videoId: vidId });
+                  }}
+                  onUploadVideoThumbnail={uploadVideoThumbnail}
+                  onCaptureVideoThumbnail={captureVideoThumbnail}
+                  onNotify={notify}
+                />
+              )}
 
-                {activeTab === 'history' && <HistoryView history={history} />}
+              {activeTab === 'history' && <HistoryView history={history} />}
 
-                {activeTab === 'settings' && (
-                  <SettingsView
-                    settings={settings}
-                    system={system}
-                    onUpdateSettings={updateSettings}
-                    onNotify={notify}
-                  />
-                )}
-              </Suspense>
+              {activeTab === 'settings' && (
+                <SettingsView
+                  settings={settings}
+                  system={system}
+                  onUpdateSettings={updateSettings}
+                  onNotify={notify}
+                />
+              )}
             </>
           )}
         </main>

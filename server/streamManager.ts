@@ -198,12 +198,10 @@ function isUnrecoverableAuthOrConfigError(message: string, tcpConnected: boolean
   }
   if (
     lower.includes('netstream.publish.badname') ||
-    lower.includes('invalid argument') ||
-    lower.includes('no such file') ||
-    lower.includes('invalid data found') ||
-    lower.includes('error number -13') ||
     lower.includes('403 forbidden') ||
-    lower.includes('404 not found')
+    lower.includes('404 not found') ||
+    lower.includes('unauthorized') ||
+    lower.includes('authentication failed')
   ) {
     return true;
   }
@@ -305,11 +303,13 @@ function buildProducerArgs(
     video.width < video.height &&
     Math.abs(video.width / video.height - 9 / 16) < 0.025;
 
-  // On <= 4 vCPU hosts, native 4K/2K Portrait 9:16 H.264+AAC sources matching exact output dimensions & YouTube bitrate
-  // can stream smoothly at 1.00x via lossless bitstream copy without overloading CPU.
+  // On <= 4 vCPU hosts, native Portrait 9:16 H.264+AAC sources matching exact output dimensions & YouTube bitrate
+  // stream smoothly at 1.00x via lossless bitstream copy without overloading CPU (for 2K/4K or multi-stream 1080p).
   const canUsePortraitHighResPassthrough =
     cpuCount <= 4 &&
-    (profile.quality === '2160p' || profile.quality === '1440p') &&
+    (profile.quality === '2160p' ||
+      profile.quality === '1440p' ||
+      (profile.quality === '1080p' && concurrentStreamsCount >= 2)) &&
     video.width === outW &&
     video.height === outH &&
     outW < outH &&
@@ -410,14 +410,16 @@ function buildProducerArgs(
 
   const encoderThreads =
     concurrentStreamsCount <= 1
-      ? '0'
-      : String(Math.max(2, Math.floor(cpuCount / concurrentStreamsCount)));
+      ? String(Math.min(2, cpuCount))
+      : String(Math.max(1, Math.floor(cpuCount / concurrentStreamsCount)));
 
   args.push(
     '-c:v',
     'libx264',
     '-preset',
     preset,
+    '-tune',
+    'zerolatency',
     '-threads',
     encoderThreads,
     '-vsync',
@@ -485,9 +487,9 @@ function buildPublisherArgs(timelineOffsetSec: number, rtmpDestination: string):
     '-flags',
     'low_delay',
     '-analyzeduration',
-    '500000',
+    '3000000',
     '-probesize',
-    '524288',
+    '2097152',
     '-copyts',
     '-f',
     'mpegts',
@@ -917,7 +919,7 @@ class StreamManager extends EventEmitter {
         status: 'CONNECTING',
         desiredState: 'running',
         startedAt: now,
-        lastLiveAt: null,
+        lastLiveAt: stream.lastLiveAt ?? null,
         lastError: null,
         reconnectCount: 0,
         pid: null,
@@ -1349,11 +1351,14 @@ class StreamManager extends EventEmitter {
       return;
     }
 
-    const delayMs = Math.min(15_000, 1000 * Math.min(worker.producerRestartAttempt, 15));
+    const delayMs =
+      worker.producerRestartAttempt <= 2
+        ? 250
+        : Math.min(15_000, 1000 * Math.min(worker.producerRestartAttempt - 1, 15));
     this.appendLog(
       worker.streamId,
       'warn',
-      `${errText} Restarting playout engine seamlessly at ${worker.startOffsetSec.toFixed(1)}s in ${Math.round(delayMs / 1000)}s...`,
+      `${errText} Restarting playout engine seamlessly at ${worker.startOffsetSec.toFixed(1)}s in ${delayMs < 1000 ? `${delayMs}ms` : `${Math.round(delayMs / 1000)}s`}...`,
     );
 
     worker.producerRestartTimer = setTimeout(() => {
@@ -1501,7 +1506,7 @@ class StreamManager extends EventEmitter {
           currentStream &&
           currentStream.status !== 'LIVE' &&
           !worker.stopping &&
-          (prog.frame > 0 || prog.sizeKb > 32)
+          prog.frame > 0
         ) {
           worker.hasBeenLive = true;
           worker.reconnectAttempt = 0;
@@ -1541,9 +1546,6 @@ class StreamManager extends EventEmitter {
         lower.includes('timed out') ||
         lower.includes('connection reset') ||
         lower.includes('end of file') ||
-        lower.includes('tls') ||
-        lower.includes('gnutls') ||
-        lower.includes('handshake') ||
         lower.includes('unable to') ||
         lower.includes('could not') ||
         lower.includes('no such file') ||
