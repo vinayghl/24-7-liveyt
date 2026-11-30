@@ -16,6 +16,7 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
+import { AdBanner } from './components/AdBanner';
 import { DashboardView } from './components/DashboardView';
 import { HistoryView } from './components/HistoryView';
 import { MyStreamsView } from './components/MyStreamsView';
@@ -427,6 +428,11 @@ export default function App() {
             </>
           )}
         </main>
+
+        {/* Ad Banner Slot */}
+        <footer className="px-4 pb-6 pt-1 sm:px-6 lg:px-8 max-w-[1440px] w-full mx-auto flex justify-center">
+          <AdBanner />
+        </footer>
       </div>
 
       {/* Toast Notification */}
