@@ -2,9 +2,14 @@ import { spawn } from 'node:child_process';
 
 export interface ProbeMetadata {
   durationSec: number;
+  videoDurationSec: number;
+  audioDurationSec: number | null;
   width: number;
   height: number;
   fps: number;
+  isVfr: boolean;
+  keyframeIntervalSec: number | null;
+  hasDisplayRotation: boolean;
   videoCodec: string;
   audioCodec: string | null;
   hasAudio: boolean;
@@ -24,6 +29,85 @@ function parseFrameRate(raw: string | undefined): number {
   }
   const direct = Number(raw);
   return Number.isFinite(direct) && direct > 0 && direct <= 240 ? Math.round(direct * 100) / 100 : 30;
+}
+
+function parsePositiveSeconds(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed * 1000) / 1000 : null;
+}
+
+function probeKeyframeIntervalSec(filePath: string, videoDurationSec: number): Promise<number | null> {
+  return new Promise((resolve) => {
+    const args = [
+      '-v',
+      'quiet',
+      '-select_streams',
+      'v:0',
+      '-skip_frame',
+      'nokey',
+      '-show_entries',
+      'frame=best_effort_timestamp_time',
+      '-read_intervals',
+      '%+16',
+      '-of',
+      'csv=p=0',
+      filePath,
+    ];
+
+    const proc = spawn('ffprobe', args, { shell: false });
+    let stdout = '';
+    let settled = false;
+
+    const finish = (val: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      finish(null);
+    }, 3500);
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    proc.on('error', () => finish(null));
+    proc.on('close', (code) => {
+      if (code !== 0) {
+        finish(null);
+        return;
+      }
+      const timestamps = stdout
+        .split(/[\r\n]+/)
+        .map((line) => Number.parseFloat(line.trim()))
+        .filter((val) => Number.isFinite(val) && val >= 0)
+        .slice(0, 8);
+
+      if (timestamps.length >= 2) {
+        let maxGap = 0;
+        for (let i = 1; i < timestamps.length; i++) {
+          const gap = timestamps[i] - timestamps[i - 1];
+          if (gap > maxGap) maxGap = gap;
+        }
+        finish(maxGap > 0 ? Math.round(maxGap * 100) / 100 : null);
+        return;
+      }
+
+      if (timestamps.length === 1 && videoDurationSec > 0) {
+        finish(Math.round(videoDurationSec * 100) / 100);
+        return;
+      }
+
+      finish(null);
+    });
+  });
 }
 
 export function checkBinaryVersion(binary: 'ffmpeg' | 'ffprobe'): Promise<{ available: boolean; version: string }> {
@@ -78,7 +162,7 @@ export function probeVideoFile(filePath: string): Promise<ProbeMetadata> {
       reject(new Error(`Failed to invoke ffprobe: ${err.message}`));
     });
 
-    proc.on('close', (code) => {
+    proc.on('close', async (code) => {
       if (code !== 0) {
         reject(new Error(stderr.trim() || 'Uploaded file is not a valid video container.'));
         return;
@@ -91,8 +175,11 @@ export function probeVideoFile(filePath: string): Promise<ProbeMetadata> {
             codec_name?: string;
             width?: number;
             height?: number;
+            duration?: string;
             avg_frame_rate?: string;
             r_frame_rate?: string;
+            tags?: { rotate?: string };
+            side_data_list?: Array<{ rotation?: number | string; side_data_type?: string }>;
           }>;
           format?: {
             duration?: string;
@@ -108,14 +195,51 @@ export function probeVideoFile(filePath: string): Promise<ProbeMetadata> {
         }
 
         const audioStream = streams.find((s) => s.codec_type === 'audio');
-        const durationSec = Math.max(0, Number.parseFloat(parsed.format?.duration ?? '0') || 0);
+        const formatDurationSec = Math.max(0, Number.parseFloat(parsed.format?.duration ?? '0') || 0);
+        const videoDurationSec = parsePositiveSeconds(videoStream.duration) ?? formatDurationSec;
+        const audioDurationSec = audioStream
+          ? parsePositiveSeconds(audioStream.duration) ?? formatDurationSec
+          : null;
         const bitRateBps = Number.parseInt(parsed.format?.bit_rate ?? '0', 10) || 0;
 
+        // Parse rotation from display matrix or stream rotate tag so orientation reflects visible portrait/landscape
+        let rotationDeg = 0;
+        const sideRotation = videoStream.side_data_list?.find(
+          (sd) => sd.rotation !== undefined,
+        )?.rotation;
+        if (sideRotation !== undefined) {
+          const parsedRot = Number(sideRotation);
+          if (Number.isFinite(parsedRot)) rotationDeg = parsedRot;
+        } else if (videoStream.tags?.rotate) {
+          const parsedRot = Number.parseFloat(videoStream.tags.rotate);
+          if (Number.isFinite(parsedRot)) rotationDeg = parsedRot;
+        }
+        const normalizedRot = ((Math.round(rotationDeg) % 360) + 360) % 360;
+        const isQuarterTurnRotated = normalizedRot === 90 || normalizedRot === 270;
+        const hasDisplayRotation = normalizedRot !== 0;
+
+        const rawWidth = videoStream.width ?? 0;
+        const rawHeight = videoStream.height ?? 0;
+        const displayWidth = isQuarterTurnRotated ? rawHeight : rawWidth;
+        const displayHeight = isQuarterTurnRotated ? rawWidth : rawHeight;
+
+        const avgFps = videoStream.avg_frame_rate ? parseFrameRate(videoStream.avg_frame_rate) : 0;
+        const rFps = videoStream.r_frame_rate ? parseFrameRate(videoStream.r_frame_rate) : 0;
+        const fps = avgFps > 0 ? avgFps : rFps > 0 ? rFps : 30;
+        const isVfr = avgFps > 0 && rFps > 0 && Math.abs(avgFps - rFps) > 1.0;
+
+        const keyframeIntervalSec = await probeKeyframeIntervalSec(filePath, videoDurationSec);
+
         resolve({
-          durationSec: Math.round(durationSec * 10) / 10,
-          width: videoStream.width ?? 0,
-          height: videoStream.height ?? 0,
-          fps: parseFrameRate(videoStream.avg_frame_rate || videoStream.r_frame_rate),
+          durationSec: Math.round(formatDurationSec * 10) / 10,
+          videoDurationSec: Math.round(videoDurationSec * 1000) / 1000,
+          audioDurationSec: audioDurationSec !== null ? Math.round(audioDurationSec * 1000) / 1000 : null,
+          width: displayWidth,
+          height: displayHeight,
+          fps,
+          isVfr,
+          keyframeIntervalSec,
+          hasDisplayRotation,
           videoCodec: videoStream.codec_name ?? 'unknown',
           audioCodec: audioStream?.codec_name ?? null,
           hasAudio: Boolean(audioStream),

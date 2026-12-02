@@ -364,6 +364,7 @@ export default function App() {
                   videos={videos}
                   logsByStream={logsByStream}
                   maxUploadBytes={maxUploadBytes}
+                  cpuCount={system?.cpuCount ?? null}
                   onSaveConfig={updateStreamConfig}
                   onStartStream={startStream}
                   onStopStream={stopStream}

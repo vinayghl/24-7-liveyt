@@ -1,7 +1,8 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -86,6 +87,7 @@ function buildSystemInfo(): SystemInfo {
     storageLimitBytes: MAX_STORAGE_BYTES,
     maxUploadBytes: MAX_UPLOAD_BYTES,
     videoCount: store.getVideos().length,
+    cpuCount: Math.max(1, os.cpus().length || 2),
   };
 }
 
@@ -270,6 +272,7 @@ function formatYoutubeApiError(status: number, bodyText: string): string {
 async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
+  const activePreviewStops = new Set<() => void>();
 
   let observedPublicOrigin: string | null = null;
   const capturePublicOrigin = (req: Request): void => {
@@ -501,6 +504,11 @@ async function startServer(): Promise<void> {
           audioCodec: meta.audioCodec,
           hasAudio: meta.hasAudio,
           bitrateKbps: meta.bitrateKbps,
+          videoDurationSec: meta.videoDurationSec,
+          audioDurationSec: meta.audioDurationSec,
+          isVfr: meta.isVfr,
+          keyframeIntervalSec: meta.keyframeIntervalSec,
+          hasDisplayRotation: meta.hasDisplayRotation,
           uploadedAt: new Date().toISOString(),
         };
 
@@ -729,6 +737,11 @@ async function startServer(): Promise<void> {
         audioCodec: meta.audioCodec,
         hasAudio: meta.hasAudio,
         bitrateKbps: meta.bitrateKbps,
+        videoDurationSec: meta.videoDurationSec,
+        audioDurationSec: meta.audioDurationSec,
+        isVfr: meta.isVfr,
+        keyframeIntervalSec: meta.keyframeIntervalSec,
+        hasDisplayRotation: meta.hasDisplayRotation,
         uploadedAt: new Date().toISOString(),
       };
 
@@ -880,7 +893,31 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const args = ['-hide_banner', '-loglevel', 'error', '-i', filePath];
+    if (req.destroyed || res.writableEnded) {
+      return;
+    }
+
+    const activeWorkers = streamManager.getActiveWorkerCount();
+    const cpuCount = Math.max(1, os.cpus().length || 2);
+    if (activeWorkers >= 2 && cpuCount <= 2) {
+      res.status(503).json({
+        error: 'Preview transcoding is paused while multiple live streams are active to protect broadcast stability.',
+      });
+      return;
+    }
+
+    // Never allow multiple preview FFmpeg processes to stack up and starve live broadcasts
+    for (const stopExisting of Array.from(activePreviewStops)) {
+      stopExisting();
+    }
+
+    const args = ['-hide_banner', '-loglevel', 'error'];
+    if (activeWorkers > 0) {
+      // Real-time pacing prevents a preview request from saturating 100%+ CPU against active RTMP streams
+      args.push('-re');
+    }
+    args.push('-i', filePath);
+
     if (!video.hasAudio) {
       args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100');
       args.push('-map', '0:v:0', '-map', '1:a:0', '-shortest');
@@ -888,9 +925,12 @@ async function startServer(): Promise<void> {
       args.push('-map', '0:v:0', '-map', '0:a:0?');
     }
 
+    const maxPreviewWidth = activeWorkers > 0 ? 426 : 720;
+    const previewCrf = activeWorkers > 0 ? '30' : '27';
+
     args.push(
       '-vf',
-      "scale='min(720\\,iw)':-2,pad='ceil(iw/2)*2':'ceil(ih/2)*2',format=yuv420p",
+      `scale='min(${maxPreviewWidth}\\,iw)':-2,pad='ceil(iw/2)*2':'ceil(ih/2)*2',format=yuv420p`,
       '-c:v',
       'libx264',
       '-preset',
@@ -904,7 +944,7 @@ async function startServer(): Promise<void> {
       '-level',
       '4.1',
       '-crf',
-      '27',
+      previewCrf,
       '-g',
       '30',
       '-keyint_min',
@@ -912,7 +952,7 @@ async function startServer(): Promise<void> {
       '-c:a',
       'aac',
       '-b:a',
-      '128k',
+      '96k',
       '-ar',
       '44100',
       '-ac',
@@ -924,7 +964,7 @@ async function startServer(): Promise<void> {
       'pipe:1',
     );
 
-    const proc = spawn('ffmpeg', args, {
+    const proc: ChildProcess = spawn('ffmpeg', args, {
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -934,15 +974,18 @@ async function startServer(): Promise<void> {
     let stderr = '';
 
     const stopProc = () => {
+      if (clientClosed) return;
       clientClosed = true;
-      if (!proc.killed) {
+      activePreviewStops.delete(stopProc);
+      if (!proc.killed && proc.exitCode === null) {
         proc.kill('SIGTERM');
         setTimeout(() => {
-          if (!proc.killed) proc.kill('SIGKILL');
+          if (!proc.killed && proc.exitCode === null) proc.kill('SIGKILL');
         }, 1200);
       }
     };
 
+    activePreviewStops.add(stopProc);
     req.on('close', stopProc);
     res.on('close', stopProc);
 
@@ -973,6 +1016,7 @@ async function startServer(): Promise<void> {
     });
 
     proc.on('error', (err) => {
+      activePreviewStops.delete(stopProc);
       if (!headersSent && !clientClosed) {
         headersSent = true;
         res.status(500).json({ error: `Failed to start FFmpeg preview: ${err.message}` });
@@ -980,6 +1024,7 @@ async function startServer(): Promise<void> {
     });
 
     proc.on('close', (code) => {
+      activePreviewStops.delete(stopProc);
       if (clientClosed) return;
       if (!headersSent) {
         headersSent = true;
@@ -1751,6 +1796,9 @@ async function startServer(): Promise<void> {
   const handleShutdown = () => {
     clearInterval(wsHeartbeatTimer);
     clearInterval(cloudKeepaliveTimer);
+    for (const stopExisting of Array.from(activePreviewStops)) {
+      stopExisting();
+    }
     streamManager.shutdownForServerRestart();
     for (const extra of extraServers) {
       extra.close();

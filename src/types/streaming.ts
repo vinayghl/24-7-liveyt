@@ -18,6 +18,11 @@ export interface VideoAsset {
   audioCodec: string | null;
   hasAudio: boolean;
   bitrateKbps: number;
+  videoDurationSec?: number;
+  audioDurationSec?: number | null;
+  isVfr?: boolean;
+  keyframeIntervalSec?: number | null;
+  hasDisplayRotation?: boolean;
   thumbnailFilename?: string | null;
   thumbnailUpdatedAt?: string | null;
   uploadedAt: string;
@@ -127,6 +132,7 @@ export interface SystemInfo {
   storageLimitBytes: number;
   maxUploadBytes: number;
   videoCount: number;
+  cpuCount?: number;
 }
 
 export type WsServerEvent =

@@ -54,6 +54,7 @@ interface DashboardViewProps {
   videos: VideoAsset[];
   logsByStream: Record<string, StreamLogEntry[]>;
   maxUploadBytes: number;
+  cpuCount?: number | null;
   onSaveConfig: (streamId: string, patch: StreamConfigPatch) => Promise<StreamConfigPublic>;
   onStartStream: (streamId: string) => Promise<StreamConfigPublic>;
   onStopStream: (streamId: string) => Promise<StreamConfigPublic>;
@@ -83,6 +84,7 @@ export function DashboardView({
   videos,
   logsByStream,
   maxUploadBytes,
+  cpuCount = null,
   onSaveConfig,
   onStartStream,
   onStopStream,
@@ -826,7 +828,7 @@ export function DashboardView({
                               key={`bg-${selectedVideo.id}-native`}
                               src={previewSrc}
                               preload="metadata"
-                              autoPlay={activeStream.status === 'LIVE'}
+                              autoPlay={false}
                               loop={loop}
                               muted
                               playsInline
@@ -846,9 +848,9 @@ export function DashboardView({
                           key={`fg-${selectedVideo.id}-${usingTranscode ? 'transcode' : 'native'}`}
                           src={previewSrc}
                           poster={effectiveThumbSrc ?? undefined}
-                          preload="metadata"
+                          preload={isRunning ? 'none' : 'metadata'}
                           controls
-                          autoPlay={activeStream.status === 'LIVE'}
+                          autoPlay={false}
                           loop={loop}
                           muted={mutedPreview}
                           playsInline
@@ -879,7 +881,7 @@ export function DashboardView({
                           }}
                           onSeeked={syncBgVideo}
                           onError={() => {
-                            if (!usingTranscode) {
+                            if (!usingTranscode && !isWebNativeVideo(selectedVideo) && !isRunning) {
                               setUseTranscodePreview(true);
                             } else {
                               setPreviewError(true);
@@ -1554,6 +1556,20 @@ export function DashboardView({
               <p className="text-[11px] text-zinc-500">
                 Single vertical RTMP stream only. Horizontal 16:9 output and YouTube Dual Streaming are disabled for Shorts Live Feed eligibility.
               </p>
+
+              {cpuCount !== null &&
+                cpuCount <= 2 &&
+                (quality === '2160p' ||
+                  quality === '1440p' ||
+                  (quality === '1080p' && fps === 60) ||
+                  (selectedVideo !== null && Math.max(selectedVideo.width, selectedVideo.height) > 1920)) && (
+                  <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-200">
+                    <span className="font-semibold text-amber-100">{cpuCount}-vCPU Server Protection: </span>
+                    To prevent 3-second YouTube buffering and auto-disconnects, 2K/4K input decoding automatically scales software transcodes to{' '}
+                    <span className="font-mono text-amber-100">720×1280 @ 30 FPS (4000k CBR)</span>, while standard 1080p sources cap at{' '}
+                    <span className="font-mono text-amber-100">1080×1920 @ 30 FPS (6000k CBR)</span>. Native 9:16 H.264/AAC MP4 files with ≤4s keyframes and matched audio stream at full {targetDims} · {fps} FPS via zero-CPU passthrough.
+                  </div>
+                )}
 
               <div className="space-y-2">
                 <label className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.07] bg-white/[0.02] px-3.5 py-2.5 cursor-pointer">

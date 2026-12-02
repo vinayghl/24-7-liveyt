@@ -411,7 +411,11 @@ export function VideoLibraryView({
 
                           <button
                             type="button"
-                            onClick={() => setPreviewVideo(video)}
+                            onClick={() => {
+                              setPreviewUseTranscode(false);
+                              setPreviewFailed(false);
+                              setPreviewVideo(video);
+                            }}
                             className="inline-flex items-center gap-1 rounded-md border border-white/[0.1] bg-white/[0.04] px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-white/[0.1] cursor-pointer"
                           >
                             <Play className="h-3 w-3" />
@@ -498,7 +502,13 @@ export function VideoLibraryView({
                   loop
                   playsInline
                   onError={() => {
-                    if (!previewUseTranscode && isWebNativeVideo(previewVideo)) {
+                    const anyStreamActive = streams.some(
+                      (s) =>
+                        s.status === 'LIVE' ||
+                        s.status === 'CONNECTING' ||
+                        s.status === 'RECONNECTING',
+                    );
+                    if (!previewUseTranscode && !isWebNativeVideo(previewVideo) && !anyStreamActive) {
                       setPreviewUseTranscode(true);
                     } else {
                       setPreviewFailed(true);

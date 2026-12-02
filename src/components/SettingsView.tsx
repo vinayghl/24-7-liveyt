@@ -180,6 +180,15 @@ export function SettingsView({
                 </span>
               </div>
 
+              {typeof system.cpuCount === 'number' && (
+                <div className="flex items-center justify-between py-2.5">
+                  <span className="text-zinc-400">Server CPU Cores</span>
+                  <span className="font-mono text-zinc-200 tabular-nums">
+                    {system.cpuCount} vCPU{system.cpuCount === 1 ? '' : 's'}
+                  </span>
+                </div>
+              )}
+
               <div className="flex items-center justify-between py-2.5">
                 <span className="flex items-center gap-2 text-zinc-400">
                   <Shield className="h-3.5 w-3.5" />
