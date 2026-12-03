@@ -365,6 +365,8 @@ export default function App() {
                   logsByStream={logsByStream}
                   maxUploadBytes={maxUploadBytes}
                   cpuCount={system?.cpuCount ?? null}
+                  isEphemeralPreview={system?.isEphemeralPreview ?? false}
+                  onOpenSettings={() => handleSelectNav('settings')}
                   onSaveConfig={updateStreamConfig}
                   onStartStream={startStream}
                   onStopStream={stopStream}

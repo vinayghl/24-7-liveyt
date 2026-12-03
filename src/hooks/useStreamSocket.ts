@@ -491,8 +491,18 @@ export function useStreamSocket() {
     // Keep Cloud Run ingress warm past the 60-minute WebSocket ceiling while broadcasting
     const keepaliveTimer = window.setInterval(() => {
       if (!mountedRef.current || !hasActiveStreamRef.current) return;
-      void fetch(apiUrl('/api/health?keepalive=client'), { cache: 'no-store' }).catch(() => {});
-    }, 180_000);
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+        } catch {
+          // ignore
+        }
+      }
+      void fetch(apiUrl('/api/health?keepalive=client'), {
+        cache: 'no-store',
+        keepalive: true,
+      }).catch(() => {});
+    }, 45_000);
 
     return () => {
       mountedRef.current = false;

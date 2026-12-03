@@ -1,11 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { DATA_DIR } from './config.ts';
+import { DATA_DIR, IS_EPHEMERAL_SANDBOX, getEffectiveCpuCount } from './config.ts';
 import { computeDestinationFingerprint, decryptSecret, sanitizeLogText } from './crypto.ts';
 import { probeVideoFile } from './ffprobe.ts';
 import { MpegTsKeyframeGate } from './mpegtsGate.ts';
@@ -76,7 +75,7 @@ interface ActiveWorker {
   publisherNeedsAdaptationReconnect: boolean;
   effectiveProducerFps: 30 | 60;
   slowEncodeStreak: number;
-  cpuFallbackLevel: 0 | 1 | 2;
+  cpuFallbackLevel: 0 | 1 | 2 | 3;
 
   // Publisher health metrics
   publisherStderrBuffer: string;
@@ -244,14 +243,14 @@ function formatFriendlyError(rawError: string, tcpConnected: boolean, rtmpBaseUr
 }
 
 interface VerticalEncodingProfile {
-  quality: '2160p' | '1440p' | '1080p' | '720p' | '480p';
+  quality: '2160p' | '1440p' | '1080p' | '720p' | '480p' | '360p';
   width: number;
   height: number;
   targetKbps: number;
 }
 
 function getVerticalEncodingProfile(
-  quality: StoredStreamRecord['quality'],
+  quality: StoredStreamRecord['quality'] | '360p',
   fps: 30 | 60,
 ): VerticalEncodingProfile {
   switch (quality) {
@@ -263,6 +262,8 @@ function getVerticalEncodingProfile(
       return { quality: '720p', width: 720, height: 1280, targetKbps: fps === 60 ? 5500 : 4000 };
     case '480p':
       return { quality: '480p', width: 480, height: 854, targetKbps: fps === 60 ? 3000 : 2500 };
+    case '360p':
+      return { quality: '360p', width: 360, height: 640, targetKbps: 1200 };
     case '1080p':
     default:
       return { quality: '1080p', width: 1080, height: 1920, targetKbps: fps === 60 ? 7500 : 6000 };
@@ -274,14 +275,14 @@ export function resolveSafeTranscodeProfile(
   requestedFps: 30 | 60,
   cpuCount: number,
   concurrentStreamsCount: number,
-  cpuFallbackLevel: 0 | 1 | 2,
+  cpuFallbackLevel: 0 | 1 | 2 | 3,
   video?: Pick<VideoAsset, 'width' | 'height' | 'fps' | 'videoCodec'>,
 ): {
   profile: VerticalEncodingProfile;
   fps: 30 | 60;
   downgradedReason: string | null;
 } {
-  let effectiveQuality = requestedQuality;
+  let effectiveQuality: StoredStreamRecord['quality'] | '360p' = requestedQuality;
   let effectiveFps: 30 | 60 = requestedFps;
   let downgradedReason: string | null = null;
 
@@ -296,19 +297,36 @@ export function resolveSafeTranscodeProfile(
     maxSourceDim > 1920 ||
     (isHeavySourceCodec && maxSourceDim >= 1080 && (video?.fps || 30) >= 45);
 
-  if (cpuFallbackLevel >= 2) {
+  if (cpuFallbackLevel >= 3) {
+    effectiveQuality = '360p';
+    effectiveFps = 30;
+    downgradedReason = 'Emergency CPU protection active (360p @ 30 FPS · fast fit) to stay live without buffering.';
+  } else if (cpuFallbackLevel === 2) {
     effectiveQuality = '480p';
     effectiveFps = 30;
-    downgradedReason = 'Adaptive CPU protection active (480p @ 30 FPS) to prevent buffering.';
+    downgradedReason = 'Adaptive CPU protection active (480p @ 30 FPS · fast fit) to prevent buffering.';
   } else if (cpuFallbackLevel === 1) {
     if (effectiveQuality === '2160p' || effectiveQuality === '1440p' || effectiveQuality === '1080p') {
       effectiveQuality = '720p';
     }
     effectiveFps = 30;
-    downgradedReason = 'Adaptive CPU protection stepped down to 720p @ 30 FPS to maintain >= 1.00x real-time speed.';
-  } else if (cpuCount <= 2) {
-    // Empirically verified on 2 vCPUs: 1080p source -> 1080p30 runs ~1.27x and 720p60 runs ~1.28x;
-    // decoding 4K/2K or high-FPS HEVC/VP9 into 1080p30 drops to ~0.89x (below 1.00x), whereas 720p30 holds >= 1.00x.
+    downgradedReason = 'Adaptive CPU protection stepped down to 720p @ 30 FPS (fast fit) to maintain >= 1.00x real-time speed.';
+  } else if (cpuCount < 1.25) {
+    if (sourceHighDecodeLoad || concurrentStreamsCount >= 2) {
+      effectiveQuality = '480p';
+      effectiveFps = 30;
+      downgradedReason = `Container CPU budget is ${cpuCount} vCPU: auto-scaled software transcode to 480p @ 30 FPS (2500k CBR) for smooth >= 1.00x real-time live delivery.`;
+    } else if (effectiveQuality === '2160p' || effectiveQuality === '1440p' || effectiveQuality === '1080p') {
+      effectiveQuality = '720p';
+      effectiveFps = 30;
+      downgradedReason = `Container CPU budget is ${cpuCount} vCPU: capped software transcode from ${requestedQuality.toUpperCase()} to 720p @ 30 FPS (4000k CBR) so encode speed stays >= 1.00x real-time.`;
+    } else if (effectiveQuality === '720p' && effectiveFps === 60) {
+      effectiveFps = 30;
+      downgradedReason = `Container CPU budget is ${cpuCount} vCPU: adjusted 720p software transcode to 30 FPS to maintain >= 1.00x speed.`;
+    }
+  } else if (cpuCount <= 2.25) {
+    // Empirically verified on 2 vCPUs: 1080p source -> 1080p30 runs >= 1.25x and 720p60 runs >= 1.25x;
+    // decoding 4K/2K or high-FPS HEVC/VP9 into 1080p30 drops below 1.00x, whereas 720p30 holds >= 1.00x.
     if (sourceHighDecodeLoad && (effectiveQuality === '2160p' || effectiveQuality === '1440p' || effectiveQuality === '1080p')) {
       effectiveQuality = '720p';
       effectiveFps = 30;
@@ -325,7 +343,7 @@ export function resolveSafeTranscodeProfile(
       effectiveFps = 30;
       downgradedReason = `Server has ${cpuCount} vCPUs: 1080p software transcode runs at 30 FPS (6000k CBR) so encode speed stays >= 1.25x without 3s buffering (use 720p 60 FPS for 60fps transcoding, or upload native 1080x1920 60fps H.264/AAC MP4 for passthrough).`;
     }
-  } else if (cpuCount <= 4) {
+  } else if (cpuCount <= 4.25) {
     if (effectiveQuality === '2160p') {
       effectiveQuality = '1440p';
       effectiveFps = 30;
@@ -350,14 +368,14 @@ export function buildProducerArgs(
   startOffsetSec: number,
   producerTsOffsetSec: number,
   concurrentStreamsCount: number,
-  cpuFallbackLevel: 0 | 1 | 2,
+  cpuFallbackLevel: 0 | 1 | 2 | 3,
   concatManifestPath: string | null = null,
 ): {
   args: string[];
   width: number;
   height: number;
   fps: 30 | 60;
-  fitMode: 'blur' | 'crop' | 'stretch';
+  fitMode: 'blur' | 'crop' | 'stretch' | 'pad';
   targetKbps: number;
   passthrough: boolean;
   isTailPass: boolean;
@@ -368,12 +386,14 @@ export function buildProducerArgs(
 
   // Shorts-Only Vertical Streaming Mode: NEVER send horizontal 16:9.
   const requestedProfile = getVerticalEncodingProfile(stream.quality, stream.fps);
-  const fitMode: 'blur' | 'crop' | 'stretch' =
+  const requestedFitMode: 'blur' | 'crop' | 'stretch' =
     stream.verticalFitMode === 'crop' || stream.verticalFitMode === 'stretch'
       ? stream.verticalFitMode
       : 'blur';
+  const fitMode: 'blur' | 'crop' | 'stretch' | 'pad' =
+    cpuFallbackLevel >= 1 && requestedFitMode === 'blur' ? 'pad' : requestedFitMode;
 
-  const cpuCount = Math.max(1, os.cpus().length || 2);
+  const cpuCount = getEffectiveCpuCount();
   const isSourceAlreadyVertical916 =
     video.width > 0 &&
     video.height > 0 &&
@@ -393,7 +413,6 @@ export function buildProducerArgs(
   // Native Portrait 9:16 H.264+AAC CBR/CFR sources with <=4s keyframes & zero display rotation stream at <2% CPU via copy
   const canUsePortraitHighResPassthrough =
     cpuFallbackLevel === 0 &&
-    cpuCount <= 4 &&
     !video.hasDisplayRotation &&
     !video.isVfr &&
     hasBroadcastSafeGop &&
@@ -408,7 +427,7 @@ export function buildProducerArgs(
     video.videoCodec.toLowerCase() === 'h264' &&
     video.hasAudio &&
     (video.audioCodec || '').toLowerCase() === 'aac' &&
-    video.bitrateKbps >= Math.round(requestedProfile.targetKbps * 0.65) &&
+    video.bitrateKbps >= Math.round(requestedProfile.targetKbps * 0.5) &&
     Math.abs(video.fps - stream.fps) <= 1.5;
 
   // CRITICAL: Never combine `-ss` with `-stream_loop -1` in FFmpeg (causes EOF seek loops & negative PTS).
@@ -499,14 +518,13 @@ export function buildProducerArgs(
   const preset = 'ultrafast';
 
   if (fitMode === 'blur' && !isSourceAlreadyVertical916) {
-    const bgW = 180;
-    const bgH = 320;
-    args.push(
-      '-filter_complex',
-      `[0:v]fps=${effectiveFps},split=2[bg_src][fg_src];[bg_src]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bgW}:${bgH},boxblur=8:1,scale=${outW}:${outH}:flags=fast_bilinear[bg];[fg_src]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=fast_bilinear[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]`,
-      '-map',
-      '[vout]',
-    );
+    const bgW = 144;
+    const bgH = 256;
+    const preScaleBeforeSplit =
+      video.width > outW || video.height > outH
+        ? `[0:v]fps=${effectiveFps},scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=fast_bilinear,split=2[fg][bg_src];[bg_src]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bgW}:${bgH},boxblur=6:1,scale=${outW}:${outH}:flags=fast_bilinear[bg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]`
+        : `[0:v]fps=${effectiveFps},split=2[bg_src][fg_src];[bg_src]scale=${bgW}:${bgH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${bgW}:${bgH},boxblur=6:1,scale=${outW}:${outH}:flags=fast_bilinear[bg];[fg_src]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=fast_bilinear[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]`;
+    args.push('-filter_complex', preScaleBeforeSplit, '-map', '[vout]');
     if (video.hasAudio) {
       args.push('-map', '0:a:0', '-af', 'aresample=async=1:first_pts=0');
     } else {
@@ -520,7 +538,7 @@ export function buildProducerArgs(
       fitMode === 'crop'
         ? // Crop to exact 9:16 BEFORE scaling so 16:9 sources never upscale to 3413x1920 first (saves ~50% CPU)
           `fps=${effectiveFps},crop='min(iw,trunc(ih*${outW}/${outH}/2)*2)':'min(ih,trunc(iw*${outH}/${outW}/2)*2)',scale=${outW}:${outH}:flags=fast_bilinear,setsar=1,format=yuv420p`
-        : fitMode === 'blur'
+        : fitMode === 'blur' || fitMode === 'pad'
           ? `fps=${effectiveFps},scale=${outW}:${outH}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p`
           : `fps=${effectiveFps},scale=${outW}:${outH}:flags=fast_bilinear,setsar=1,format=yuv420p`;
 
@@ -535,10 +553,9 @@ export function buildProducerArgs(
     args.push('-vf', vf);
   }
 
-  const encoderThreads =
-    concurrentStreamsCount <= 1
-      ? '0'
-      : String(Math.max(1, Math.floor(cpuCount / concurrentStreamsCount)));
+  const encoderThreads = String(
+    Math.max(1, Math.min(4, Math.floor(cpuCount / Math.max(1, concurrentStreamsCount)) || 1)),
+  );
 
   args.push(
     '-c:v',
@@ -625,9 +642,9 @@ function buildPublisherArgs(timelineOffsetSec: number, rtmpDestination: string):
     '-flags',
     'low_delay',
     '-analyzeduration',
-    '500000',
+    '1500000',
     '-probesize',
-    '524288',
+    '2097152',
     '-copyts',
     '-f',
     'mpegts',
@@ -657,8 +674,54 @@ function buildPublisherArgs(timelineOffsetSec: number, rtmpDestination: string):
   ];
 }
 
+function isChildAlive(proc: ChildProcess | null): proc is ChildProcess {
+  return Boolean(proc && proc.exitCode === null && proc.signalCode === null);
+}
+
+const terminatingProcesses = new WeakSet<ChildProcess>();
+
+/**
+ * Cleanly terminates an FFmpeg child process.
+ * IMPORTANT: Never gate SIGKILL on `!proc.killed`, because Node sets `proc.killed = true`
+ * immediately upon `proc.kill('SIGTERM')`, even if the child ignores SIGTERM!
+ */
+function terminateProcess(
+  proc: ChildProcess | null,
+  forceKillAfterMs = 1500,
+  closeStdin = false,
+): void {
+  if (!isChildAlive(proc)) return;
+  if (closeStdin && proc.stdin && !proc.stdin.destroyed) {
+    try {
+      proc.stdin.end();
+      proc.stdin.destroy();
+    } catch {
+      // ignore
+    }
+  }
+  if (terminatingProcesses.has(proc)) return;
+  terminatingProcesses.add(proc);
+
+  const forceTimer = setTimeout(() => {
+    if (isChildAlive(proc)) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  }, forceKillAfterMs);
+  forceTimer.unref();
+
+  try {
+    proc.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+}
+
 function killProcessGracefully(proc: ChildProcess | null, timeoutMs = 2500): Promise<void> {
-  if (!proc || proc.killed || proc.exitCode !== null || proc.signalCode !== null) {
+  if (!isChildAlive(proc)) {
     return Promise.resolve();
   }
   return new Promise<void>((resolve) => {
@@ -671,7 +734,7 @@ function killProcessGracefully(proc: ChildProcess | null, timeoutMs = 2500): Pro
     };
 
     const forceTimer = setTimeout(() => {
-      if (!proc.killed && proc.exitCode === null) {
+      if (isChildAlive(proc)) {
         try {
           proc.kill('SIGKILL');
         } catch {
@@ -680,9 +743,13 @@ function killProcessGracefully(proc: ChildProcess | null, timeoutMs = 2500): Pro
       }
       finish();
     }, timeoutMs);
+    forceTimer.unref();
 
     proc.once('close', finish);
     try {
+      if (proc.stdin && !proc.stdin.destroyed) {
+        proc.stdin.end();
+      }
       proc.kill('SIGTERM');
     } catch {
       finish();
@@ -1236,7 +1303,7 @@ class StreamManager extends EventEmitter {
       const now = Date.now();
 
       // 1. Check Producer freeze (decoder/encoder stopped advancing)
-      if (worker.producerProcess && !worker.producerProcess.killed) {
+      if (isChildAlive(worker.producerProcess)) {
         const producerIdleMs = now - worker.producerLastAdvanceAtMs;
         if (producerIdleMs > PRODUCER_FREEZE_TIMEOUT_MS) {
           const msg = `Media playout producer froze for ${Math.round(producerIdleMs / 1000)}s without frame advancement.`;
@@ -1246,18 +1313,12 @@ class StreamManager extends EventEmitter {
             'warn',
             `${msg} Relaunching playout engine at ${worker.currentPlaybackPositionSec.toFixed(1)}s...`,
           );
-          const stalledProd = worker.producerProcess;
-          if (stalledProd && !stalledProd.killed) {
-            stalledProd.kill('SIGTERM');
-            setTimeout(() => {
-              if (!stalledProd.killed && stalledProd.exitCode === null) stalledProd.kill('SIGKILL');
-            }, 2000);
-          }
+          terminateProcess(worker.producerProcess, 1500, false);
         }
       }
 
       // 2. Check Publisher RTMP stall / freeze (ONLY kills Stage 2 Output; Producer stays alive!)
-      if (worker.publisherProcess && !worker.publisherProcess.killed) {
+      if (isChildAlive(worker.publisherProcess)) {
         const pubIdleMs = now - worker.publisherLastAdvanceAtMs;
         const limitMs = worker.hasBeenLive
           ? PUBLISHER_STALL_TIMEOUT_MS
@@ -1271,13 +1332,7 @@ class StreamManager extends EventEmitter {
             `${msg} Reconnecting RTMP output while keeping video playout continuous...`,
           );
           worker.gate.detachSink();
-          const stalledPub = worker.publisherProcess;
-          if (stalledPub && !stalledPub.killed) {
-            stalledPub.kill('SIGTERM');
-            setTimeout(() => {
-              if (!stalledPub.killed && stalledPub.exitCode === null) stalledPub.kill('SIGKILL');
-            }, 2000);
-          }
+          terminateProcess(worker.publisherProcess, 1200, true);
         }
       }
     }, WATCHDOG_INTERVAL_MS);
@@ -1458,11 +1513,10 @@ class StreamManager extends EventEmitter {
           const now = Date.now();
           if (prog.frame > worker.producerFrame) {
             worker.producerLastAdvanceAtMs = now;
-            if (
-              worker.producerRestartAttempt > 0 &&
-              now - worker.producerStartedAtMs > 60_000
-            ) {
+            if (now - worker.producerStartedAtMs > 60_000) {
               worker.producerRestartAttempt = 0;
+              worker.producerLastErrorLine = null;
+              worker.producerSlowWarned = false;
             }
           }
           worker.producerFrame = prog.frame;
@@ -1488,9 +1542,10 @@ class StreamManager extends EventEmitter {
             worker.producerSampleFrame = prog.frame;
             worker.producerSampleEncodedSec = prog.encodedTimeSec;
 
-            if (now - worker.producerStartedAtMs > 25_000 && instFps > 0.5) {
+            if (now - worker.producerStartedAtMs > 12_000 && instFps > 0.5) {
               if (instSpeed < 0.92) {
-                worker.slowEncodeStreak += 1;
+                // Step down quickly on severe starvation (< 0.45x, e.g. 3 fps on 60fps), steadily on mild overload
+                worker.slowEncodeStreak += instSpeed < 0.45 ? 2 : 1;
                 if (!worker.producerSlowWarned) {
                   worker.producerSlowWarned = true;
                   this.appendLog(
@@ -1502,24 +1557,28 @@ class StreamManager extends EventEmitter {
                 if (
                   !worker.producerIsPassthrough &&
                   !worker.producerAdapting &&
-                  worker.cpuFallbackLevel < 2 &&
-                  worker.slowEncodeStreak >= 5 &&
+                  worker.cpuFallbackLevel < 3 &&
+                  worker.slowEncodeStreak >= 4 &&
                   worker.producerProcess
                 ) {
                   worker.producerAdapting = true;
-                  worker.cpuFallbackLevel = (worker.cpuFallbackLevel + 1) as 0 | 1 | 2;
+                  worker.cpuFallbackLevel = (worker.cpuFallbackLevel + 1) as 0 | 1 | 2 | 3;
                   this.appendLog(
                     worker.streamId,
                     'warn',
                     `Sustained real-time CPU bottleneck (${instFps.toFixed(1)}/${targetFps} fps · ${instSpeed.toFixed(2)}x). Automatically stepping down encoding tier to eliminate buffering...`,
                   );
-                  const procToReplace = worker.producerProcess;
-                  if (procToReplace && !procToReplace.killed) {
-                    procToReplace.kill('SIGTERM');
-                    setTimeout(() => {
-                      if (!procToReplace.killed && procToReplace.exitCode === null) procToReplace.kill('SIGKILL');
-                    }, 1500);
-                  }
+                  terminateProcess(worker.producerProcess, 1500, false);
+                } else if (
+                  worker.cpuFallbackLevel >= 3 &&
+                  worker.slowEncodeStreak === 6 &&
+                  IS_EPHEMERAL_SANDBOX
+                ) {
+                  this.appendLog(
+                    worker.streamId,
+                    'warn',
+                    `Container CPU is severely throttled by the preview sandbox (${instSpeed.toFixed(2)}x even at 360p). Deploy on an always-on host (Fly.io, Railway, Render, or a VPS) or upload a native 9:16 H.264/AAC MP4 for <2% CPU passthrough.`,
+                  );
                 }
               } else if (instSpeed >= 0.97) {
                 worker.slowEncodeStreak = Math.max(0, worker.slowEncodeStreak - 1);
@@ -1636,7 +1695,7 @@ class StreamManager extends EventEmitter {
         true,
       );
 
-      const cpuCount = Math.max(1, os.cpus().length || 2);
+      const cpuCount = getEffectiveCpuCount();
       const concurrentStreamsCount = Math.max(
         this.workers.size,
         store.getStoredStreams().filter((s) => s.desiredState === 'running').length,
@@ -1654,14 +1713,10 @@ class StreamManager extends EventEmitter {
       const resolutionChanged =
         worker.producerActiveResolution !== null && worker.producerActiveResolution !== nextRes;
 
-      if (resolutionChanged && worker.publisherProcess && !worker.publisherProcess.killed) {
+      if (resolutionChanged && isChildAlive(worker.publisherProcess)) {
         worker.publisherNeedsAdaptationReconnect = true;
         worker.gate.detachSink();
-        const oldPub = worker.publisherProcess;
-        oldPub.kill('SIGTERM');
-        setTimeout(() => {
-          if (!oldPub.killed && oldPub.exitCode === null) oldPub.kill('SIGKILL');
-        }, 1500);
+        terminateProcess(worker.publisherProcess, 1200, true);
       }
 
       this.spawnProducer(worker);
@@ -1790,12 +1845,7 @@ class StreamManager extends EventEmitter {
               `Detected RTMP ingest socket backpressure (${mb} MB queued). Resetting output publisher without interrupting video playout...`,
             );
             worker.gate.detachSink();
-            if (!proc.killed) {
-              proc.kill('SIGTERM');
-              setTimeout(() => {
-                if (!proc.killed && proc.exitCode === null) proc.kill('SIGKILL');
-              }, 2000);
-            }
+            terminateProcess(proc, 1200, true);
           },
         });
       }
@@ -2251,12 +2301,8 @@ class StreamManager extends EventEmitter {
       worker.gate.detachSink();
       this.clearWorkerTimers(worker);
       this.cleanupConcatManifest(worker);
-      if (worker.publisherProcess && !worker.publisherProcess.killed) {
-        worker.publisherProcess.kill('SIGTERM');
-      }
-      if (worker.producerProcess && !worker.producerProcess.killed) {
-        worker.producerProcess.kill('SIGTERM');
-      }
+      terminateProcess(worker.publisherProcess, 1000, true);
+      terminateProcess(worker.producerProcess, 1000, false);
     }
     try {
       store.flushSync();

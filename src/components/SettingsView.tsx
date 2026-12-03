@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Cpu, HardDrive, Save, Server, Shield } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Cpu, HardDrive, Save, Server, Shield } from 'lucide-react';
 import type { PlatformSettings, SystemInfo } from '../types/streaming';
 import { formatBytes, formatDuration } from '../utils/format';
 
@@ -224,6 +224,18 @@ export function SettingsView({
               </div>
 
               <div className="flex items-center justify-between py-2.5">
+                <span className="text-zinc-400">Hosting Environment</span>
+                <span
+                  className={`font-mono ${
+                    system.isEphemeralPreview ? 'text-amber-300' : 'text-emerald-400'
+                  }`}
+                >
+                  {system.hostingEnvironment ??
+                    (system.isEphemeralPreview ? 'Ephemeral Preview Sandbox' : 'Dedicated Server')}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between py-2.5">
                 <span className="text-zinc-400">Node.js Runtime & Process Uptime</span>
                 <span className="font-mono text-zinc-200 tabular-nums">
                   {system.nodeVersion} · {formatDuration(system.uptimeSec)}
@@ -269,6 +281,22 @@ export function SettingsView({
             </p>
           </div>
         </div>
+        {system?.isEphemeralPreview && (
+          <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <div className="space-y-1">
+              <p className="font-semibold">Why Preview Streams Stop After ~7–9 Hours</p>
+              <p className="text-amber-200/85 leading-relaxed">
+                You are currently running inside an ephemeral preview sandbox whose container and temporary disk are automatically recycled every ~7–9 hours. For true 24/7 continuous broadcasts, deploy with the included{' '}
+                <span className="font-mono text-amber-100">Dockerfile</span>,{' '}
+                <span className="font-mono text-amber-100">fly.toml</span>, or{' '}
+                <span className="font-mono text-amber-100">render.yaml</span> on an always-on host (Fly.io, Railway, Render, or a VPS) with persistent storage mounted to{' '}
+                <span className="font-mono text-amber-100">/app/data</span> and{' '}
+                <span className="font-mono text-amber-100">/app/storage</span>.
+              </p>
+            </div>
+          </div>
+        )}
       </section>
     </div>
   );

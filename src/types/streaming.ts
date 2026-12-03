@@ -133,6 +133,8 @@ export interface SystemInfo {
   maxUploadBytes: number;
   videoCount: number;
   cpuCount?: number;
+  isEphemeralPreview?: boolean;
+  hostingEnvironment?: string;
 }
 
 export type WsServerEvent =

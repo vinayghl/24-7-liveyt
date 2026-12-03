@@ -55,6 +55,8 @@ interface DashboardViewProps {
   logsByStream: Record<string, StreamLogEntry[]>;
   maxUploadBytes: number;
   cpuCount?: number | null;
+  isEphemeralPreview?: boolean;
+  onOpenSettings?: () => void;
   onSaveConfig: (streamId: string, patch: StreamConfigPatch) => Promise<StreamConfigPublic>;
   onStartStream: (streamId: string) => Promise<StreamConfigPublic>;
   onStopStream: (streamId: string) => Promise<StreamConfigPublic>;
@@ -85,6 +87,8 @@ export function DashboardView({
   logsByStream,
   maxUploadBytes,
   cpuCount = null,
+  isEphemeralPreview = false,
+  onOpenSettings,
   onSaveConfig,
   onStartStream,
   onStopStream,
@@ -125,6 +129,7 @@ export function DashboardView({
   );
   const [useTranscodePreview, setUseTranscodePreview] = useState(false);
   const [previewError, setPreviewError] = useState(false);
+  const [sandboxNoticeDismissed, setSandboxNoticeDismissed] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [ytUser, setYtUser] = useState<User | null>(null);
@@ -600,6 +605,41 @@ export function DashboardView({
           </div>
         </div>
       </section>
+
+      {isEphemeralPreview && !sandboxNoticeDismissed && (
+        <section className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <div className="space-y-0.5 min-w-0">
+              <p className="font-semibold text-amber-100">
+                Preview Sandbox Notice: ~7–9 Hour Container Lifetime
+              </p>
+              <p className="text-amber-200/85 leading-relaxed">
+                This temporary preview environment automatically resets after ~7–9 hours and wipes uploaded files. For uninterrupted 24/7 live streaming beyond 9 hours, host the app on an always-on server (Fly.io, Railway, Render, or a VPS with persistent storage).
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+            {onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="rounded-md border border-amber-400/35 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-100 hover:bg-amber-500/25 whitespace-nowrap cursor-pointer"
+              >
+                Hosting Info
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="Dismiss preview notice"
+              onClick={() => setSandboxNoticeDismissed(true)}
+              className="rounded-md p-1 text-amber-300/80 hover:bg-amber-500/20 hover:text-amber-100 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Top Broadcast Control Strip */}
       <section className="rounded-xl border border-white/[0.08] bg-gradient-to-b from-white/[0.03] to-[#111318] p-5">

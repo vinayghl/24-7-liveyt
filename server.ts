@@ -14,6 +14,8 @@ import {
   ALLOWED_VIDEO_EXTENSIONS,
   ALLOWED_VIDEO_MIMES,
   DEFAULT_YOUTUBE_RTMP_URL,
+  HOSTING_ENVIRONMENT,
+  IS_EPHEMERAL_SANDBOX,
   MAX_STORAGE_MB,
   MAX_THUMBNAIL_BYTES,
   MAX_UPLOAD_MB,
@@ -22,6 +24,7 @@ import {
   UPLOAD_CHUNK_BYTES,
   VIDEOS_DIR,
   ensureDirectories,
+  getEffectiveCpuCount,
 } from './server/config.ts';
 import {
   computeDestinationFingerprint,
@@ -87,7 +90,9 @@ function buildSystemInfo(): SystemInfo {
     storageLimitBytes: MAX_STORAGE_BYTES,
     maxUploadBytes: MAX_UPLOAD_BYTES,
     videoCount: store.getVideos().length,
-    cpuCount: Math.max(1, os.cpus().length || 2),
+    cpuCount: Math.round(getEffectiveCpuCount() * 10) / 10,
+    isEphemeralPreview: IS_EPHEMERAL_SANDBOX,
+    hostingEnvironment: HOSTING_ENVIRONMENT,
   };
 }
 
@@ -357,6 +362,17 @@ async function startServer(): Promise<void> {
     ws.on('pong', () => {
       wsAlive.set(ws, true);
     });
+    ws.on('message', (data) => {
+      wsAlive.set(ws, true);
+      try {
+        const msg = JSON.parse(data.toString('utf8')) as { type?: string };
+        if (msg?.type === 'ping' && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+        }
+      } catch {
+        // ignore non-JSON frames
+      }
+    });
 
     const initPayload: WsServerEvent = {
       type: 'init',
@@ -398,11 +414,16 @@ async function startServer(): Promise<void> {
 
   const cloudKeepaliveTimer = setInterval(() => {
     if (!streamManager.hasRunningStreams()) return;
-    const targetOrigin = validEnvAppUrl || observedPublicOrigin || `http://127.0.0.1:${PORT}`;
-    void fetch(`${targetOrigin}/api/health?keepalive=server`, {
-      signal: AbortSignal.timeout(5000),
-    }).catch(() => {});
-  }, 120_000);
+    const targets = new Set<string>();
+    if (observedPublicOrigin) targets.add(observedPublicOrigin);
+    if (validEnvAppUrl) targets.add(validEnvAppUrl);
+    targets.add(`http://127.0.0.1:${PORT}`);
+    for (const origin of targets) {
+      void fetch(`${origin}/api/health?keepalive=server`, {
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {});
+    }
+  }, 60_000);
   cloudKeepaliveTimer.unref();
 
   streamManager.on('stream:updated', (stream) => {
